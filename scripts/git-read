@@ -1,0 +1,429 @@
+#!/bin/bash
+# git-read: run one read-only git command for the /security helper.
+#
+# Usage: git-read <diff|log|show|status|merge-base> [options] [revisions] [-- paths]
+#        git-read -h
+#
+# Only those five commands run, each with only the options in the allowlist
+# table in this file. Anything else is refused, including git -c, --output,
+# --ext-diff, --textconv, --no-index, --show-signature, %G format placeholders,
+# named formats other than git's own, absolute paths and paths that climb out
+# with "..". Every command runs as
+#   git --no-pager --literal-pathspecs -c core.fsmonitor= -c diff.external=
+#       -c core.hooksPath=/dev/null -c log.showSignature=false ...
+# with GIT_* variables from the caller removed, network transports blocked
+# (so a partial clone cannot fetch) and every clean/smudge filter and diff
+# textconv driver found in git config switched off, so repository settings
+# cannot make git run a program. diff, log and show also get
+# --no-ext-diff --no-textconv --no-color.
+#
+# Output and error text have terminal control characters (all of C0 except
+# tab, newline and NUL; DEL; C1) and Unicode direction controls removed.
+# Read-only: it never writes to the repository or anywhere else.
+#
+# change-scope and closer-look source this file and call gr_run, which applies
+# the same allowlist and hardening but leaves stdout raw, so that file names
+# read with -z stay exact. Nothing outside a script can reach that path.
+#
+# Exit codes: 0 OK; 1 git answered "no" (for example merge-base --is-ancestor);
+#             2 usage error, refused option or git error; 127 git is not installed.
+
+export LC_ALL=C
+GR_GIT=$(type -P git)
+case $PATH in /usr/bin:/bin:/usr/sbin:/sbin:*) ;; *) PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH ;; esac
+
+# Allowlist: commands<TAB>option<TAB>kind[:value type]
+#   flag         the exact token
+#   eq:T         --opt=VALUE
+#   opteq:T      --opt or --opt=VALUE
+#   attached:T   -oVALUE (VALUE not empty)
+#   optattached:T  -o or -oVALUE
+#   next:T       -o VALUE (next argument) or -oVALUE
+#   dashnum      -<number>, as in log -5
+GR_TABLE='diff,log,show	-p	flag
+diff,log,show	--patch	flag
+diff,log,show	-s	flag
+diff,log,show	--no-patch	flag
+diff,log,show	--stat	flag
+diff,log,show	--numstat	flag
+diff,log,show	--shortstat	flag
+diff,log,show	--name-only	flag
+diff,log,show	--name-status	flag
+diff,log,show	--summary	flag
+diff,log,show	--raw	flag
+diff,log,show	-z	flag
+diff,log,show	-U	attached:num
+diff,log,show	--unified	eq:num
+diff,log,show	--no-renames	flag
+diff,log,show	-M	flag
+diff,log,show	--find-renames	flag
+diff,log,show	--diff-filter	eq:filter
+diff,log,show	-w	flag
+diff,log,show	--ignore-all-space	flag
+diff,log,show	-b	flag
+diff,log,show	--ignore-space-change	flag
+diff,log,show	--ignore-blank-lines	flag
+diff,log,show	-W	flag
+diff,log,show	--function-context	flag
+diff,log,show	-a	flag
+diff,log,show	--text	flag
+diff,log,show	-R	flag
+diff,log,show	--full-index	flag
+diff,log,show	--abbrev	opteq:num
+diff,log,show	--src-prefix	eq:word
+diff,log,show	--dst-prefix	eq:word
+diff,log,show	--no-prefix	flag
+diff,log,show	--minimal	flag
+diff,log,show	--patience	flag
+diff,log,show	--histogram	flag
+diff,log,show	--word-diff	flag
+diff	--cached	flag
+diff	--staged	flag
+diff	--merge-base	flag
+diff	--no-relative	flag
+diff	--quiet	flag
+diff	--exit-code	flag
+diff	--check	flag
+log,show	--format	eq:fmt
+log,show	--pretty	eq:fmt
+log,show	--oneline	flag
+log,show	--abbrev-commit	flag
+log,show	--no-abbrev-commit	flag
+log,show	--date	eq:date
+log,show	--decorate	flag
+log,show	--no-decorate	flag
+log,show	-m	flag
+log,show	--first-parent	flag
+log,show	-S	attached:text
+log,show	-G	attached:text
+log	-n	next:num
+log	--max-count	eq:num
+log	-#	dashnum
+log	--skip	eq:num
+log	--since	eq:text
+log	--after	eq:text
+log	--until	eq:text
+log	--before	eq:text
+log	--author	eq:text
+log	--committer	eq:text
+log	--grep	eq:text
+log	-i	flag
+log	--regexp-ignore-case	flag
+log	--all-match	flag
+log	--follow	flag
+log	--no-merges	flag
+log	--merges	flag
+log	--reverse	flag
+log	--topo-order	flag
+log	--date-order	flag
+log	--graph	flag
+log	--all	flag
+log	--branches	flag
+log	--tags	flag
+log	--remotes	flag
+log	--left-right	flag
+log	--cherry-pick	flag
+log	--boundary	flag
+log	--ancestry-path	flag
+log	--full-diff	flag
+log	--full-history	flag
+status	--porcelain	opteq:porcelain
+status	--short	flag
+status	-s	flag
+status	--long	flag
+status	--branch	flag
+status	-b	flag
+status	-z	flag
+status	--untracked-files	eq:untracked
+status	-u	optattached:untracked
+status	--no-renames	flag
+status	--find-renames	flag
+status	--ahead-behind	flag
+status	--no-ahead-behind	flag
+status	--ignored	opteq:ignored
+status	--show-stash	flag
+merge-base	--is-ancestor	flag
+merge-base	--all	flag
+merge-base	--octopus	flag
+merge-base	--independent	flag
+merge-base	--fork-point	flag'
+
+# Fixed settings on every call. Repository config cannot override a -c.
+GR_CFG=(-c core.fsmonitor= -c diff.external= -c core.hooksPath=/dev/null
+	-c core.quotePath=true -c log.showSignature=false -c format.pretty=medium
+	-c gpg.program= -c gpg.openpgp.program= -c gpg.x509.program= -c gpg.ssh.program=
+	-c diff.submodule=short -c status.submoduleSummary=false
+	-c protocol.allow=never -c color.ui=never -c color.status=never)
+
+gr_usage() { # [script file]: print its header comment
+	sed -n '2,/^$/s/^# \{0,1\}//p' "${1:-${BASH_SOURCE[0]}}"
+}
+
+# Remove terminal control characters and Unicode direction controls.
+# Keeps tab, newline and NUL, and leaves other UTF-8 (such as é or €) intact.
+gr_sanitize() {
+	tr -d '\001-\010\013-\037\177' |
+		sed -e $'s/\302[\200-\237]//g' \
+			-e $'s/\342\200[\216\217\252-\256]//g' \
+			-e $'s/\342\201[\246-\251]//g' \
+			-e $'s/\330\234//g'
+}
+
+gr_refuse() {
+	printf 'git-read: refused: %s\n' "$*" | gr_sanitize >&2
+	return 2
+}
+
+gr_check_value() { # type value option
+	local type=$1 val=$2 opt=$3
+	case $type in
+	num) case $val in '' | *[!0-9]*) ;; *) [ ${#val} -le 9 ] && return 0 ;; esac ;;
+	filter) case $val in '' | *[!ACDMRTUXBacdmrtuxb]*) ;; *) return 0 ;; esac ;;
+	word) case $val in '' | -* | *[!A-Za-z0-9._/-]*) ;; *) return 0 ;; esac ;;
+	date) case $val in '' | *[!A-Za-z0-9._:%+-]*) ;; *) return 0 ;; esac ;;
+	text) [ -n "$val" ] && return 0 ;;
+	porcelain) case $val in v1 | v2 | 1 | 2) return 0 ;; esac ;;
+	untracked) case $val in no | normal | all) return 0 ;; esac ;;
+	ignored) case $val in traditional | no | matching) return 0 ;; esac ;;
+	fmt)
+		case $val in
+		*%G*)
+			gr_refuse "$opt: %G placeholders make git run gpg. Drop them."
+			return 2
+			;;
+		format:* | tformat:* | *%*) return 0 ;;
+		oneline | short | medium | full | fuller | reference | email | raw | mboxrd) return 0 ;;
+		esac
+		gr_refuse "$opt=$val: only git's built-in formats or a format string with % placeholders are allowed (named formats come from repository config)."
+		return 2
+		;;
+	esac
+	gr_refuse "$opt: \"$val\" is not a valid value. Run git-read -h for what is allowed."
+	return 2
+}
+
+# Revisions and paths. Paths are literal (--literal-pathspecs) and must stay
+# inside the repository.
+gr_check_path() {
+	case $1 in
+	'') gr_refuse "empty argument." ;;
+	/*) gr_refuse "\"$1\": absolute paths are not allowed. Use a path inside the repository." ;;
+	.. | ../* | */.. | */../*) gr_refuse "\"$1\": paths may not climb out of the repository with \"..\"." ;;
+	*) return 0 ;;
+	esac
+}
+
+# Match one option token against the table. Sets GR_TAKES_NEXT=1 when the
+# option consumes the following argument.
+gr_match_option() { # command token next-token
+	local cmd=$1 tok=$2 next=$3 cmds opt kind type
+	GR_TAKES_NEXT=0
+	while IFS=$'\t' read -r cmds opt kind; do
+		case ",$cmds," in *",$cmd,"*) ;; *) continue ;; esac
+		type=${kind#*:}
+		kind=${kind%%:*}
+		case $kind in
+		flag) [ "$tok" = "$opt" ] && return 0 ;;
+		eq)
+			case $tok in "$opt="*)
+				gr_check_value "$type" "${tok#"$opt="}" "$opt"
+				return
+				;;
+			esac
+			;;
+		opteq)
+			[ "$tok" = "$opt" ] && return 0
+			case $tok in "$opt="*)
+				gr_check_value "$type" "${tok#"$opt="}" "$opt"
+				return
+				;;
+			esac
+			;;
+		attached)
+			case $tok in "$opt"?*)
+				gr_check_value "$type" "${tok#"$opt"}" "$opt"
+				return
+				;;
+			esac
+			;;
+		optattached)
+			[ "$tok" = "$opt" ] && return 0
+			case $tok in "$opt"?*)
+				gr_check_value "$type" "${tok#"$opt"}" "$opt"
+				return
+				;;
+			esac
+			;;
+		next)
+			if [ "$tok" = "$opt" ]; then
+				gr_check_value "$type" "$next" "$opt" || return 2
+				GR_TAKES_NEXT=1
+				return 0
+			fi
+			case $tok in "$opt"?*)
+				gr_check_value "$type" "${tok#"$opt"}" "$opt"
+				return
+				;;
+			esac
+			;;
+		dashnum) case $tok in -[0-9]*) gr_check_value num "${tok#-}" "$tok" && return 0 ;; esac ;;
+		esac
+	done <<EOF
+$GR_TABLE
+EOF
+	gr_refuse "\"$tok\" is not an allowed option for git $cmd. Run git-read -h for the allowlist."
+}
+
+# Validate the arguments and build GR_ARGV: command, forced flags, arguments.
+gr_validate() {
+	local cmd=${1-} tok paths=0
+	case $cmd in
+	diff | log | show | status | merge-base) ;;
+	*)
+		gr_refuse "git-read runs only diff, log, show, status or merge-base, not \"$cmd\"."
+		return 2
+		;;
+	esac
+	shift
+	GR_ARGV=("$cmd")
+	case $cmd in
+	diff) GR_ARGV+=(--no-ext-diff --no-textconv --no-color --ignore-submodules=dirty) ;;
+	log | show) GR_ARGV+=(--no-ext-diff --no-textconv --no-color) ;;
+	status) GR_ARGV+=(--ignore-submodules=dirty) ;;
+	esac
+	while [ $# -gt 0 ]; do
+		tok=$1
+		shift
+		if [ $paths = 1 ]; then
+			gr_check_path "$tok" || return 2
+		elif [ "$tok" = -- ]; then
+			paths=1
+		else
+			case $tok in
+			-*)
+				gr_match_option "$cmd" "$tok" "${1-}" || return 2
+				if [ "$GR_TAKES_NEXT" = 1 ]; then
+					GR_ARGV+=("$tok")
+					tok=$1
+					shift
+				fi
+				;;
+			*) gr_check_path "$tok" || return 2 ;;
+			esac
+		fi
+		GR_ARGV+=("$tok")
+	done
+	return 0
+}
+
+# Run git with a clean environment and the fixed settings.
+gr_exec() {
+	(
+		for v in $(compgen -e); do
+			case $v in GIT_* | PAGER) unset "$v" 2>/dev/null ;; esac
+		done
+		export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
+		export GIT_ALLOW_PROTOCOL=
+		i=0
+		while [ $i -lt ${#GR_OVR_KEYS[@]} ]; do
+			export "GIT_CONFIG_KEY_$i=${GR_OVR_KEYS[$i]}" "GIT_CONFIG_VALUE_$i=${GR_OVR_VALS[$i]}"
+			i=$((i + 1))
+		done
+		export GIT_CONFIG_COUNT=$i
+		exec "$GR_GIT" --no-pager --literal-pathspecs "${GR_CFG[@]}" "$@" </dev/null
+	)
+}
+
+gr_tmpfile() {
+	mktemp "${GR_TMPDIR:-${TMPDIR:-/tmp}}/git-read.XXXXXX"
+}
+
+# Switch off every filter driver (clean, smudge, process) and diff driver
+# (textconv, command) that git config defines, for this directory. Filters
+# run on working-tree files during status and diff, so --no-textconv alone
+# is not enough. Keys go through GIT_CONFIG_KEY_n, so a driver name with "="
+# or spaces cannot confuse the parser.
+gr_load_overrides() {
+	[ "${GR_OVR_DIR-}" = "$PWD" ] && return 0
+	GR_OVR_KEYS=()
+	GR_OVR_VALS=()
+	local f rc rec key rest sub seen=$'\n'
+	f=$(gr_tmpfile) || return 2
+	gr_exec config -z --get-regexp '^(filter|diff)\.' >"$f" 2>/dev/null
+	rc=$?
+	if [ $rc -gt 1 ]; then
+		rm -f "$f"
+		printf 'git-read: could not read git config (git exited with %s). Check the repository config.\n' "$rc" >&2
+		return 2
+	fi
+	while IFS= read -r -d '' rec; do
+		key=${rec%%$'\n'*}
+		rest=${key#*.}
+		sub=${rest%.*}
+		[ "$sub" = "$rest" ] && continue # no subsection, such as diff.renames
+		case $seen in *$'\n'"${key%%.*}.$sub"$'\n'*) continue ;; esac
+		seen="$seen${key%%.*}.$sub"$'\n'
+		case $key in
+		filter.*)
+			GR_OVR_KEYS+=("filter.$sub.clean" "filter.$sub.smudge" "filter.$sub.process" "filter.$sub.required")
+			GR_OVR_VALS+=("" "" "" "false")
+			;;
+		diff.*)
+			GR_OVR_KEYS+=("diff.$sub.textconv" "diff.$sub.command")
+			GR_OVR_VALS+=("" "")
+			;;
+		esac
+	done <"$f"
+	rm -f "$f"
+	GR_OVR_DIR=$PWD
+	return 0
+}
+
+# Validate and run. Stdout is raw (callers that print it sanitize it);
+# stderr is sanitized. Returns 0, 1, 2 or 127.
+gr_run() {
+	if [ -z "$GR_GIT" ]; then
+		echo "git-read: git is not installed. Install the Xcode command line tools (xcode-select --install) or git, then retry." >&2
+		return 127
+	fi
+	gr_validate "$@" || return 2
+	gr_load_overrides || return 2
+	local err rc
+	err=$(gr_tmpfile) || return 2
+	gr_exec "${GR_ARGV[@]}" 2>"$err"
+	rc=$?
+	gr_sanitize <"$err" >&2
+	rm -f "$err"
+	case $rc in
+	0 | 1) return $rc ;;
+	*)
+		echo "git-read: git exited with code $rc; see the message above." >&2
+		return 2
+		;;
+	esac
+}
+
+gr_main() {
+	case ${1-} in
+	-h | --help)
+		gr_usage
+		return 0
+		;;
+	'')
+		gr_usage >&2
+		return 2
+		;;
+	esac
+	local rc
+	GR_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/git-read.XXXXXX") || return 2
+	trap 'rm -rf "$GR_TMPDIR"' EXIT
+	trap 'exit 130' INT TERM
+	gr_run "$@" | gr_sanitize
+	rc=${PIPESTATUS[0]}
+	return "$rc"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	gr_main "$@"
+	exit $?
+fi

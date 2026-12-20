@@ -1,0 +1,342 @@
+#!/bin/bash
+# guard: the /security guard hook. Claude Code runs it before every tool call.
+#
+# Usage:
+#   guard        read one PreToolUse hook call (JSON) on stdin and decide
+#   guard -h     print this help
+#
+# It acts only when the call's agent_type is exactly
+# security-engineering:reviewer, the locked-down helper that reads untrusted
+# text for /security. Any other call passes untouched (exit 0, no output),
+# and jq is not even run unless the call's text names the helper.
+#
+# For the helper it applies this table, by tool name:
+#   Read, Grep, Glob    pass: exit 0, no output, normal permission rules apply
+#   SubagentHandback    pass: it hands the helper's report back to the chat
+#   Bash               allow only /bin/bash <plugin root>/scripts/<name>,
+#                       with exactly one space after /bin/bash and <name>
+#                       one of SCRIPTS below, then arguments made only of
+#                       letters, digits, spaces and . _ / : = @ % + , ^ -
+#                       Naming the script on its own, without /bin/bash in
+#                       front, is blocked: a plugin copy that has lost its
+#                       execute bits cannot run a script that way, so the
+#                       one accepted form is the one that always works.
+#                       Nothing may come between /bin/bash and the script
+#                       path, so no bash option (-c, --init-file, --rcfile)
+#                       and no environment prefix (BASH_ENV=..., env) can
+#                       reach bash, and arguments after the path are the
+#                       script's own positional parameters, not bash's.
+#                       For scripts/guard-probe it first writes the marker
+#                       $HOME/.security/guard-live/<session id> (folder mode
+#                       700, file mode 600) holding "live <epoch>", so
+#                       guard-probe can prove to the helper that the guard
+#                       decided this call. That marker is the only file the
+#                       guard ever writes.
+#   Write               allow only $HOME/.security/staging/<run-id>/<file>:
+#                       absolute, no "..", the run folder already exists and
+#                       is not reached through a symbolic link, and the file
+#                       is not "meta", a symbolic link or hard-linked
+#   WebFetch            ask the engineer, showing the exact address; block an
+#                       address that is not plain printable ASCII (no spaces,
+#                       control or look-alike letters) or is over 2000 long
+#   mcp__ tools listed ask the engineer, naming the tool
+#   in lib/connectors-read.txt
+#   anything else       block
+# Input over 1 MiB that names the helper is blocked, and so is input that is
+# not exactly one JSON object. Any failure of the guard itself also blocks.
+#
+# Exit codes: 0 pass, allow or ask (allow and ask print decision JSON on
+# stdout); 2 block (reason on stderr, starting "Blocked by the /security
+# guard:"). It never exits 1 for the helper. It reads every call and writes
+# nothing, apart from the guard-live marker described above.
+
+LC_ALL=C
+export LC_ALL
+unset CDPATH
+
+case "${1:-}" in
+  -h|--help)
+    /usr/bin/awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+    exit 0 ;;
+esac
+
+REVIEWER='security-engineering:reviewer'
+SCRIPTS='guard-probe new-run git-read gh-read change-scope closer-look finalize search list-files'
+MAX_BYTES=1048576
+ALLOW_JSON='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"security-engineering guard"}}'
+# Characters that may not appear in the plugin folder path, since Bash
+# commands name the scripts by that path without quotes.
+SHELL_CHARS=$' \t;&|$<>`()\\"\'*?!{}[]~#'
+
+DECIDED=
+on_exit() {
+  rc=$?
+  [ "$DECIDED" = 1 ] && exit "$rc"
+  printf 'Blocked by the /security guard: the guard failed (status %s). Run /security setup.\n' "$rc" >&2
+  exit 2
+}
+pass() { DECIDED=1; exit 0; }
+allow() { DECIDED=1; printf '%s\n' "$ALLOW_JSON"; exit 0; }
+block() { DECIDED=1; printf 'Blocked by the /security guard: %s\n' "$1" >&2; exit 2; }
+ask() {
+  out=$(jq -cn --arg r "security-engineering guard: $1" \
+    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}')
+  case "$out" in
+    '{"hookSpecificOutput":'*'"permissionDecision":"ask"'*'}') ;;
+    *) block "could not build the question for the engineer" ;;
+  esac
+  DECIDED=1
+  printf '%s\n' "$out"
+  exit 0
+}
+
+# Fast path, no jq: a call whose text does not name the helper is not ours.
+# Read all of stdin so the name cannot hide past the size limit. The marker
+# carries /bin/cat's status as well, because a short read would drop the
+# helper's name from the text and the fast path would then pass the call as
+# not ours, silently and with status 0, where no hook setting can catch it.
+IN=$(/bin/cat; printf 'x%s' "$?")
+CATRC=${IN##*x}
+IN=${IN%x*}
+case "$CATRC" in
+  0) ;;
+  *) block "the guard could not read the whole tool call (read status $CATRC), so it cannot tell whose call this is. Run /security setup." ;;
+esac
+
+if [ "${#IN}" -gt "$MAX_BYTES" ]; then
+  # grep exits 1 for "not found"; an error (2) must not count as not found.
+  printf '%s' "$IN" | /usr/bin/grep -q -F -e "$REVIEWER"
+  [ "$?" = 1 ] && exit 0
+  trap on_exit EXIT
+  block "the tool call is larger than 1 MiB"
+fi
+case "$IN" in
+  *"$REVIEWER"*) ;;
+  *"/.security/runs/"*)
+    # Outside the helper, the only thing the guard does is let the engineer's
+    # chat read a saved /security report without a permission prompt, so
+    # "fix finding 1" works. Anything unexpected falls back to normal rules.
+    home=${HOME:-}
+    case "$home" in /*) ;; *) exit 0 ;; esac
+    ok=$(printf '%s' "$IN" | jq -r -s --arg d "${home%/}/.security/runs/" '
+      if length == 1 and (.[0] | type) == "object" and .[0].tool_name == "Read"
+         and (.[0].agent_type == null)
+         and (.[0].tool_input.file_path | type) == "string"
+         and (.[0].tool_input.file_path | startswith($d))
+         and (.[0].tool_input.file_path | contains("..") | not)
+         and (.[0].tool_input.file_path | explode | any(.[]; . < 32 or . == 127) | not)
+      then "YES" else "NO" end' 2>/dev/null)
+    [ "$ok" = YES ] && printf '%s\n' "$ALLOW_JSON"
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+
+# From here every exit other than a decision below becomes a block.
+trap on_exit EXIT
+
+command -v jq >/dev/null 2>&1 || block "jq is missing, so the guard cannot read the tool call. Install jq, then run /security setup."
+
+# jq 1.6 (macOS /usr/bin/jq) exits 0 on a parse error, so every jq result is
+# checked against the exact text it must print, never by exit status alone.
+KIND=$(printf '%s' "$IN" | jq -r -s --arg rv "$REVIEWER" '
+  if length != 1 or (.[0] | type) != "object" then "BAD"
+  elif .[0].agent_type != $rv then "OTHER"
+  elif (.[0].tool_name | type) == "string"
+       and (.[0].tool_name | test("\\A[A-Za-z0-9_.:-]{1,200}\\z"))
+  then "TOOL " + .[0].tool_name
+  else "BADTOOL" end' 2>/dev/null)
+case "$KIND" in
+  OTHER) pass ;;
+  "TOOL "*) TOOL=${KIND#TOOL } ;;
+  BADTOOL) block "the tool name is missing or not plain text" ;;
+  *) block "the tool call is not one valid JSON object" ;;
+esac
+
+# mark_live: write the marker that proves to guard-probe that this guard
+# decided its call. Only guard-probe reads it, and only within 15 seconds, so
+# the marker tells nobody anything later. A failure to write it blocks the
+# call: a helper must never carry on believing it is guarded when it is not.
+mark_live() {
+  home=${HOME:-}
+  while [ "${home%/}" != "$home" ]; do home=${home%/}; done
+  case "$home" in
+    /*) ;;
+    *) block "HOME is not set to an absolute path, so the guard cannot prove it is on. Run /security setup." ;;
+  esac
+  sid=$(printf '%s' "$IN" | jq -r -s '
+    .[0].session_id
+    | if type == "string" and length > 0 and length <= 200
+         and (test("\\A[A-Za-z0-9._-]+\\z")) and (startswith(".") | not)
+      then . else "nosession" end' 2>/dev/null)
+  case "$sid" in
+    ''|*[!A-Za-z0-9._-]*|.*) sid=nosession ;;
+  esac
+  for dir in "$home/.security" "$home/.security/guard-live"; do
+    [ ! -L "$dir" ] || block "$dir is a symbolic link. Remove it, then run /security setup."
+    if [ -e "$dir" ]; then
+      [ -d "$dir" ] || block "$dir is not a folder. Remove it, then run /security setup."
+    else
+      (umask 077 && /bin/mkdir "$dir") || block "the guard cannot make $dir, so it cannot prove it is on. Run /security setup."
+    fi
+    [ -O "$dir" ] || block "$dir is not owned by you. Run /security setup."
+    /bin/chmod 700 "$dir" || block "the guard cannot set $dir to mode 700. Run /security setup."
+  done
+  marker="$home/.security/guard-live/$sid"
+  [ ! -L "$marker" ] || block "$marker is a symbolic link. Remove it, then run /security setup."
+  stamp=$(/bin/date +%s) || block "the guard cannot read the time. Run /security setup."
+  case "$stamp" in ''|*[!0-9]*) block "the guard cannot read the time. Run /security setup." ;; esac
+  (umask 077 && printf 'live %s\n' "$stamp" > "$marker") ||
+    block "the guard cannot write $marker, so it cannot prove it is on. Run /security setup."
+}
+
+check_bash() {
+  verdict=$(printf '%s' "$IN" | jq -r -s \
+    --arg root "${CLAUDE_PLUGIN_ROOT:-}" --arg names "$SCRIPTS" --arg bad "$SHELL_CHARS" '
+    def unsafe: explode | any(.[]; . as $ch | . < 32 or . == 127 or ($bad | explode | any(.[]; . == $ch)));
+    # listed($cmd; $prefix): is $cmd exactly $prefix followed by a listed
+    # script name, so that the only thing wrong with it is the prefix? It
+    # answers that one question, so a command that merely needs /bin/bash in
+    # front is told apart from a command that is not a /security script at
+    # all, and each gets the reason that actually applies to it.
+    def listed($cmd; $prefix):
+      ($cmd | startswith($prefix))
+      and (($cmd | ltrimstr($prefix) | split(" ") | .[0] // "") as $n
+           | $names | split(" ") | any(.[]; . == $n));
+    .[0].tool_input.command as $c
+    | ($root + "/scripts/") as $plain
+    | ("/bin/bash " + $plain) as $dir
+    | if ($c | type) != "string" then "NOT_TEXT"
+      elif ($root | startswith("/") | not) or ($root | unsafe) then "BAD_ROOT"
+      elif ($c | startswith($dir) | not) then
+        # Name the one thing that is wrong when that is all that is wrong.
+        if listed($c; $plain) then "NEEDS_BASH" else "NOT_SCRIPT" end
+      else ($c | ltrimstr($dir)) as $rest
+        | ($rest | split(" ") | .[0] // "") as $name
+        | ($rest | .[($name | length):]) as $args
+        | if ($names | split(" ") | any(.[]; . == $name) | not) then "NOT_SCRIPT"
+          elif ($args | test("\\A( [A-Za-z0-9 ._/:=@%+,^-]*)?\\z") | not) then "BAD_ARGS"
+          else "OK " + $name end
+      end' 2>/dev/null)
+  case "$verdict" in
+    "OK guard-probe") mark_live; allow ;;
+    "OK "*) allow ;;
+    NOT_TEXT) block "the command is not plain text" ;;
+    BAD_ROOT) block "the plugin folder path is missing or has spaces or shell characters, so no /security script can run. Run /security setup." ;;
+    NEEDS_BASH) block "that is a /security script, but it must be run as \"/bin/bash ${CLAUDE_PLUGIN_ROOT:-<plugin folder>}/scripts/<name> <arguments>\". Put \"/bin/bash \" in front of the path and run it again. Naming the script on its own needs an execute bit the plugin may not have, so that form is never allowed." ;;
+    NOT_SCRIPT) block "the helper may run only the /security scripts ($SCRIPTS), each in the form \"/bin/bash ${CLAUDE_PLUGIN_ROOT:-<plugin folder>}/scripts/<name> <arguments>\", with one space after /bin/bash and nothing else in between." ;;
+    BAD_ARGS) block "script arguments may use only letters, digits, spaces and . _ / : = @ % + , ^ - (no quotes, pipes, redirection, variables or other shell characters)" ;;
+    *) block "could not check the command" ;;
+  esac
+}
+
+check_write() {
+  # Positive markers P...x keep the exact path (bash would drop trailing
+  # newlines) and catch a jq that printed nothing.
+  raw=$(printf '%s' "$IN" | jq -j -s '
+    .[0].tool_input.file_path
+    | if type == "string" and length > 0 and (explode | any(.[]; . < 32 or . == 127) | not)
+      then "P" + . else "BAD" end' 2>/dev/null; printf x)
+  case "$raw" in
+    P*x) path=${raw#P}; path=${path%x} ;;
+    *) block "the file path is missing or not plain text" ;;
+  esac
+
+  home=${HOME:-}
+  while [ "${home%/}" != "$home" ]; do home=${home%/}; done
+  case "$home" in
+    /*) ;;
+    *) block "HOME is not set to an absolute path" ;;
+  esac
+  stage="$home/.security/staging"
+  where="the helper may write only directly inside its run folder, $stage/<run-id>/, by absolute path"
+
+  case "$path" in *..*) block "the file path contains \"..\"" ;; esac
+  case "$path" in
+    "$stage"/*) ;;
+    *) block "$where" ;;
+  esac
+  rest=${path#"$stage"/}
+  run=${rest%%/*}
+  name=${rest#*/}
+  [ "$run" != "$rest" ] || block "$where"
+  case "$run" in ''|.*|*[!A-Za-z0-9._-]*) block "$where" ;; esac
+  case "$name" in ''|.*|*[!A-Za-z0-9._-]*) block "$where (file name: letters, digits and . _ - only)" ;; esac
+  # macOS folders usually ignore case, so META is the same file as meta.
+  [ "$(printf '%s' "$name" | /usr/bin/tr 'A-Z' 'a-z')" != meta ] || block "meta is written only by new-run"
+
+  phys_home=$(cd "$home" 2>/dev/null && pwd -P) || block "HOME does not exist"
+  phys_run=$(cd "$stage/$run" 2>/dev/null && pwd -P) || block "the run folder $stage/$run does not exist. Run new-run first."
+  [ "$phys_run" = "$phys_home/.security/staging/$run" ] || block "the run folder is reached through a symbolic link"
+  [ ! -L "$path" ] || block "the file is a symbolic link"
+  if [ -e "$path" ]; then
+    [ -f "$path" ] || block "the path exists and is not a regular file"
+    [ -z "$(/usr/bin/find "$path" -prune -links +1 2>/dev/null)" ] || block "the file has another hard link"
+  fi
+  allow
+}
+
+ask_fetch() {
+  # The engineer must approve exactly the address that will be fetched, so
+  # it is shown whole and unchanged. An address that cannot be shown that
+  # way (non-ASCII look-alike letters, invisible or control characters,
+  # spaces, or too long to read) is blocked, not cleaned.
+  url=$(printf '%s' "$IN" | jq -r -s '
+    .[0].tool_input.url
+    | if type != "string" or length == 0 then "NOT_TEXT"
+      elif length > 2000 then "TOO_LONG"
+      elif (explode | all(.[]; . >= 33 and . <= 126)) then "U" + .
+      else "NOT_PLAIN" end' 2>/dev/null)
+  case "$url" in
+    U*) ask "the /security helper wants to fetch ${url#U} . Allow only if you gave it this exact address." ;;
+    NOT_TEXT) block "the web address is missing or not text" ;;
+    TOO_LONG) block "the web address is over 2000 characters, too long to check. Ask the engineer to paste the content instead." ;;
+    NOT_PLAIN) block "the web address has spaces, control characters or non-ASCII letters, which can hide the real site. Ask the engineer to paste the content or give a plain address." ;;
+    *) block "could not read the web address" ;;
+  esac
+}
+
+check_read() {
+  # Reads are never blocked. Two places are allowed without a permission
+  # prompt, because the helper must read them on every run and Claude Code
+  # would otherwise ask (or, headless, refuse): the plugin's own files and
+  # the helper's own staging folder. Everything else goes through Claude
+  # Code's normal permission rules.
+  raw=$(printf '%s' "$IN" | jq -j -s '
+    .[0].tool_input.file_path
+    | if type == "string" and length > 0 and (explode | any(.[]; . < 32 or . == 127) | not)
+      then "P" + . else "BAD" end' 2>/dev/null; printf x)
+  case "$raw" in
+    P*x) path=${raw#P}; path=${path%x} ;;
+    *) pass ;;
+  esac
+  case "$path" in *..*) pass ;; esac
+  root=${CLAUDE_PLUGIN_ROOT:-}
+  case "$root" in /*) case "$path" in "${root%/}"/*) allow ;; esac ;; esac
+  home=${HOME:-}
+  case "$home" in /*) case "$path" in "${home%/}"/.security/staging/*) allow ;; esac ;; esac
+  pass
+}
+
+connector_listed() {
+  list="${CLAUDE_PLUGIN_ROOT:-}/lib/connectors-read.txt"
+  [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && [ -f "$list" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line=${line//[[:space:]]/}
+    [ -n "$line" ] && [ "$line" = "$TOOL" ] && return 0
+  done < "$list"
+  return 1
+}
+
+case "$TOOL" in
+  Read) check_read ;;
+  Grep|Glob|SubagentHandback) pass ;;
+  Bash) check_bash ;;
+  Write) check_write ;;
+  WebFetch) ask_fetch ;;
+  mcp__*)
+    connector_listed && ask "the /security helper wants to use the connector tool $TOOL. Allow only if this read fits what you asked for."
+    block "$TOOL is not a connector read tool the /security helper may use" ;;
+  *) block "$TOOL is not allowed in the /security helper. It may only read, run the /security scripts and write its draft." ;;
+esac
+block "no rule decided this call"

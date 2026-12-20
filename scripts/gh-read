@@ -1,0 +1,287 @@
+#!/bin/bash
+# gh-read: run one read-only GitHub CLI (gh) command for the /security helper.
+#
+# Usage: gh-read pr view   [<number>|<branch>] [--json <fields>] [--comments] [-R <owner>/<repo>]
+#        gh-read pr diff   [<number>|<branch>] [--name-only] [--patch] [-R <owner>/<repo>]
+#        gh-read pr checks [<number>|<branch>] [--json <fields>] [--required] [-R <owner>/<repo>]
+#        gh-read run view  [<run-id>] [--log | --log-failed] [--json <fields>] [--job <id>]
+#                          [--attempt <n>] [--verbose] [--exit-status] [-R <owner>/<repo>]
+#        gh-read run list  [--limit <n>] [--json <fields>] [--branch <name>] [--workflow <name>]
+#                          [--status <s>] [--event <e>] [--commit <sha>] [--user <login>] [--all]
+#                          [-R <owner>/<repo>]
+#        gh-read api <endpoint> [--paginate] [--slurp]
+#        gh-read -h
+#
+# Everything else is refused, including gh auth (so no token is printed),
+# pr comment, pr checkout, run download, repo clone, extensions, aliases,
+# --web, --jq and --template. gh api runs GET only: -X/--method, -f/--raw-field,
+# -F/--field, --input, --hostname, -H/--header and graphql are refused, and
+# the endpoint must be a plain path such as repos/<owner>/<repo>/pulls/1 (no
+# host, no query, no ".."). Every api response must be JSON; the value of
+# each "secret" key in it is replaced with "[REDACTED: secret]", and
+# secret-scanning endpoints are also asked for hide_secret=true.
+# -R/--repo must be <owner>/<repo>, so no other host can be reached.
+#
+# Uses the engineer's existing gh login. Output and error text have terminal
+# control characters and Unicode direction controls removed. Read-only.
+#
+# Exit codes: 0 OK; 1 pr checks reported failing or pending checks;
+#             2 usage error, refused command or gh error;
+#             127 gh is not installed (or jq, for gh-read api).
+
+export LC_ALL=C
+GHR_ORIG_PATH=$PATH
+GHR_GH=$(type -P gh)
+GHR_JQ=$(type -P jq)
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH
+
+# Allowlist: commands<TAB>option<TAB>value type ("-" for a flag).
+# A value may follow as the next argument or after "=" for --long options.
+GHR_TABLE='pr-view	--json	fields
+pr-view	--comments	-
+pr-view	-c	-
+pr-diff	--name-only	-
+pr-diff	--patch	-
+pr-checks	--json	fields
+pr-checks	--required	-
+run-view	--log	-
+run-view	--log-failed	-
+run-view	--json	fields
+run-view	--job	num
+run-view	-j	num
+run-view	--attempt	num
+run-view	-a	num
+run-view	--verbose	-
+run-view	-v	-
+run-view	--exit-status	-
+run-list	--limit	num
+run-list	-L	num
+run-list	--json	fields
+run-list	--branch	word
+run-list	-b	word
+run-list	--workflow	word
+run-list	-w	word
+run-list	--status	word
+run-list	-s	word
+run-list	--event	word
+run-list	-e	word
+run-list	--commit	sha
+run-list	-c	sha
+run-list	--user	word
+run-list	-u	word
+run-list	--all	-
+run-list	-a	-
+pr-view,pr-diff,pr-checks,run-view,run-list	-R	repo
+pr-view,pr-diff,pr-checks,run-view,run-list	--repo	repo
+api	--paginate	-
+api	--slurp	-'
+
+# jq program for api responses: replace every "secret" value.
+GHR_REDACT='def walk(f): . as $in
+  | if type == "object" then reduce keys_unsorted[] as $k ({}; . + {($k): ($in[$k] | walk(f))}) | f
+    elif type == "array" then map(walk(f)) | f
+    else f end;
+walk(if type == "object" and has("secret") then .secret = "[REDACTED: secret]" else . end)'
+
+ghr_usage() {
+	sed -n '2,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+}
+
+ghr_sanitize() {
+	tr -d '\001-\010\013-\037\177' |
+		sed -e $'s/\302[\200-\237]//g' \
+			-e $'s/\342\200[\216\217\252-\256]//g' \
+			-e $'s/\342\201[\246-\251]//g' \
+			-e $'s/\330\234//g'
+}
+
+ghr_refuse() {
+	printf 'gh-read: refused: %s\n' "$*" | ghr_sanitize >&2
+	return 2
+}
+
+ghr_check_value() { # type value what
+	local type=$1 val=$2 what=$3
+	case $type in
+	num) case $val in '' | *[!0-9]*) ;; *) [ ${#val} -le 12 ] && return 0 ;; esac ;;
+	fields) case $val in '' | *[!A-Za-z0-9_,]*) ;; *) return 0 ;; esac ;;
+	word) case $val in '' | -* | *..* | *[!A-Za-z0-9._/-]*) ;; *) return 0 ;; esac ;;
+	sha) case $val in '' | *[!0-9a-fA-F]*) ;; *) [ ${#val} -ge 7 ] && [ ${#val} -le 40 ] && return 0 ;; esac ;;
+	repo)
+		case $val in
+		*/*/* | /* | */ | -* | */-* | .* | */.* | *[!A-Za-z0-9._/-]*) ;;
+		?*/?*) return 0 ;;
+		esac
+		ghr_refuse "$what \"$val\": give the repository as <owner>/<repo> on the default host."
+		return 2
+		;;
+	prref) case $val in '' | -* | *..* | *[!A-Za-z0-9._/-]*) ;; *) return 0 ;; esac ;;
+	endpoint)
+		case $val in
+		'' | -* | *..* | *//* | *[!A-Za-z0-9._/-]*)
+			ghr_refuse "endpoint \"$val\": give a plain API path such as repos/<owner>/<repo>/pulls/1 (no host, query or \"..\")."
+			return 2
+			;;
+		esac
+		case $(printf '%s' "${val#/}" | tr 'A-Z' 'a-z') in graphql*)
+			ghr_refuse "graphql is not allowed; use a REST path."
+			return 2
+			;;
+		esac
+		return 0
+		;;
+	esac
+	ghr_refuse "$what: \"$val\" is not a valid value. Run gh-read -h for what is allowed."
+	return 2
+}
+
+# Validate the arguments and build GHR_ARGV and GHR_CMD.
+ghr_validate() {
+	local tok opt type cmds found pos=0 postype
+	case "${1-} ${2-}" in
+	'pr view' | 'pr diff' | 'pr checks' | 'run view' | 'run list')
+		GHR_CMD="$1-$2"
+		GHR_ARGV=("$1" "$2")
+		shift 2
+		;;
+	api\ *)
+		GHR_CMD=api
+		GHR_ARGV=(api)
+		shift
+		;;
+	*)
+		ghr_refuse "gh-read runs only pr view, pr diff, pr checks, run view, run list and api, not \"$*\"."
+		return 2
+		;;
+	esac
+	case $GHR_CMD in
+	pr-*) postype=prref ;;
+	run-view) postype=num ;;
+	run-list) postype= ;;
+	api) postype=endpoint ;;
+	esac
+	while [ $# -gt 0 ]; do
+		tok=$1
+		shift
+		case $tok in
+		-*)
+			found=
+			while IFS=$'\t' read -r cmds opt type; do
+				case ",$cmds," in *",$GHR_CMD,"*) ;; *) continue ;; esac
+				if [ "$tok" = "$opt" ]; then
+					found=1
+					GHR_ARGV+=("$tok")
+					if [ "$type" != - ]; then
+						ghr_check_value "$type" "${1-}" "$opt" || return 2
+						GHR_ARGV+=("$1")
+						shift
+					fi
+					break
+				fi
+				case $tok in --*=*)
+					if [ "${tok%%=*}" = "$opt" ] && [ "$type" != - ]; then
+						ghr_check_value "$type" "${tok#*=}" "$opt" || return 2
+						found=1
+						GHR_ARGV+=("$tok")
+						break
+					fi
+					;;
+				esac
+			done <<EOF
+$GHR_TABLE
+EOF
+			if [ -z "$found" ]; then
+				ghr_refuse "\"$tok\" is not an allowed option for gh ${GHR_CMD/-/ }. Run gh-read -h for the allowlist."
+				return 2
+			fi
+			;;
+		*)
+			if [ -z "$postype" ] || [ $pos -ge 1 ]; then
+				ghr_refuse "unexpected argument \"$tok\" for gh ${GHR_CMD/-/ }."
+				return 2
+			fi
+			ghr_check_value "$postype" "$tok" "argument" || return 2
+			pos=1
+			if [ $GHR_CMD = api ]; then
+				case $(printf '%s' "$tok" | tr 'A-Z' 'a-z') in *secret-scanning*) tok="$tok?hide_secret=true" ;; esac
+			fi
+			GHR_ARGV+=("$tok")
+			;;
+		esac
+	done
+	if [ $GHR_CMD = api ] && [ $pos = 0 ]; then
+		ghr_refuse "gh-read api needs an endpoint, for example repos/<owner>/<repo>/pulls/1."
+		return 2
+	fi
+	return 0
+}
+
+# Run gh with a clean environment: no pager, no prompts, no colour, no debug
+# output, and git (which gh calls to find the repository) hardened.
+ghr_exec() {
+	(
+		for v in $(compgen -e); do
+			case $v in
+			GIT_* | GH_DEBUG | DEBUG | GH_FORCE_TTY | CLICOLOR_FORCE | GH_PAGER | PAGER | GH_BROWSER | BROWSER) unset "$v" 2>/dev/null ;;
+			esac
+		done
+		export GH_PAGER=cat PAGER=cat NO_COLOR=1 GH_PROMPT_DISABLED=1 GH_SPINNER_DISABLED=1
+		export GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1
+		export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL= GIT_CONFIG_COUNT=2
+		export GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null
+		PATH=$GHR_ORIG_PATH
+		exec "$GHR_GH" "$@" </dev/null
+	)
+}
+
+ghr_main() {
+	case ${1-} in
+	-h | --help)
+		ghr_usage
+		return 0
+		;;
+	'')
+		ghr_usage >&2
+		return 2
+		;;
+	esac
+	if [ -z "$GHR_GH" ]; then
+		echo "gh-read: gh (the GitHub CLI) is not installed. Install it (brew install gh), run gh auth login, then retry." >&2
+		return 127
+	fi
+	ghr_validate "$@" || return 2
+	if [ $GHR_CMD = api ] && [ -z "$GHR_JQ" ]; then
+		echo "gh-read: jq is not installed and gh-read api needs it. Install it (brew install jq), then retry." >&2
+		return 127
+	fi
+	local tmp rc jrc
+	tmp=$(mktemp -d "${TMPDIR:-/tmp}/gh-read.XXXXXX") || return 2
+	trap 'rm -rf "$tmp"' EXIT
+	trap 'exit 130' INT TERM
+	ghr_exec "${GHR_ARGV[@]}" >"$tmp/out" 2>"$tmp/err"
+	rc=$?
+	if [ $GHR_CMD = api ] && [ -s "$tmp/out" ]; then
+		# Apple's jq 1.6 exits 0 on a parse error, so any jq message is a failure too.
+		"$GHR_JQ" "$GHR_REDACT" <"$tmp/out" >"$tmp/json" 2>"$tmp/jqerr"
+		jrc=$?
+		if [ $jrc != 0 ] || [ -s "$tmp/jqerr" ]; then
+			ghr_sanitize <"$tmp/err" >&2
+			echo "gh-read: the API response was not JSON, so it is not shown. gh-read api prints JSON responses only." >&2
+			return 2
+		fi
+		mv "$tmp/json" "$tmp/out"
+	fi
+	ghr_sanitize <"$tmp/out"
+	ghr_sanitize <"$tmp/err" >&2
+	case $rc in
+	0) return 0 ;;
+	1 | 8) if [ $GHR_CMD = pr-checks ]; then return 1; fi ;;
+	esac
+	echo "gh-read: gh exited with code $rc; see the message above." >&2
+	return 2
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	ghr_main "$@"
+	exit $?
+fi

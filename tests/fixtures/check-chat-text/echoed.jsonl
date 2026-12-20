@@ -1,0 +1,3 @@
+{"type": "system", "subtype": "init"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "echo \"Step 1 of 2 \u00b7 /security 0.1.0: reading what you gave me (about a minute)\u2026\""}}]}}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "Step 1 of 2 \u00b7 /security 0.1.0: reading what you gave me (about a minute)\u2026"}]}}

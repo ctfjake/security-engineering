@@ -1,0 +1,330 @@
+#!/bin/bash
+# run-tests: the owner's test runner for the security-engineering plugin.
+#
+# Usage: dev/run-tests [-h]
+#
+# Runs every tests/*.sh from the repo root and prints one PASS or FAIL line
+# for each, with a failing test's output indented under it. Then checks that
+# the plugin's files agree with each other:
+#   - the mode list matches across the /security argument-hint, lib/modes/
+#     and docs/guide/getting-started.md;
+#   - every /security version in the router, including its Step 1 line,
+#     matches .claude-plugin/plugin.json;
+#   - every ${CLAUDE_PLUGIN_ROOT}/<path> named in skills/ exists;
+#   - lib/ never uses ${CLAUDE_PLUGIN_ROOT} (it is only filled in SKILL.md);
+#   - hooks/hooks.json runs the guard on every tool and sets
+#     onFailure: "block", so a guard that times out or crashes blocks the call
+#     instead of letting it through;
+#   - the helper skills (look, review) and the reviewer steps
+#     (lib/reviewers.md) name only scripts the guard allows, and never quote
+#     a script path; a reviewer never runs finalize or new-run;
+#   - the router, look, the plan and report templates, new-run and
+#     setup-check agree on the lines they pass to each other;
+#   - engineer-facing text never invites typing `go`, and the router never
+#     says "Print" (a model reads it as a cue to run echo);
+#   - every reviewer, the checker and look are pinned to Opus, and no file
+#     they run from names another model;
+#   - the reviewer lens names in lib/reviewers.md are safe file names, and
+#     the router, the plan template, the checker and finalize agree with
+#     them, with the draft-<lens>.md file name and with the Run: line's
+#     Reviewers: field.
+#
+# Exit codes: 0 all passed, 1 any failure, 2 usage error.
+# Read-only: writes nothing.
+
+set -u
+LC_ALL=C
+export LC_ALL
+
+case "${1:-}" in
+  -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  '') ;;
+  *) echo "usage: dev/run-tests [-h]" >&2; exit 2 ;;
+esac
+
+root=$(cd "$(dirname "$0")/.." && pwd -P) || exit 2
+cd "$root" || exit 2
+
+failed=0
+pass() { printf 'PASS  %s\n' "$1"; }
+fail() { printf 'FAIL  %s\n' "$1"; failed=1; }
+words() { tr '\n' ' ' | sed 's/ *$//'; }
+
+# 1. Script tests.
+found=0
+for t in tests/*.sh; do
+  [ -f "$t" ] || continue
+  found=1
+  if out=$(bash "$t" </dev/null 2>&1); then
+    pass "$t"
+  else
+    fail "$t"
+    printf '%s\n' "$out" | sed 's/^/      /'
+  fi
+done
+[ "$found" = 1 ] || fail "tests/*.sh: no tests found; add one test file per script"
+
+# 2. Mode list: argument-hint, lib/modes/, and the guide.
+skill=skills/security/SKILL.md
+guide=docs/guide/getting-started.md
+hint=$(sed -n 's/^argument-hint:[^[]*\[\([a-z|-]*\)\].*/\1/p' "$skill" | head -n 1)
+# setup and fix are router rows, not lib/modes/ files.
+hint_modes=$(printf '%s\n' "$hint" | tr '|' '\n' | grep -Ev '^(setup|fix)$' | sort | words)
+file_modes=$(for f in lib/modes/*.md; do [ -f "$f" ] && basename "$f" .md; done | sort | words)
+if [ -z "$hint" ]; then
+  fail "modes: no [a|b|c] mode list in the argument-hint of $skill"
+elif [ "$(printf '%s\n' "$hint" | tr '|' '\n' | grep -Ecx 'setup|fix')" != 2 ]; then
+  fail "modes: setup or fix is missing from the argument-hint of $skill"
+elif [ "$hint_modes" != "$file_modes" ]; then
+  fail "modes: argument-hint has '$hint_modes' (plus setup and fix) but lib/modes/ has '$file_modes'"
+else
+  pass "modes: argument-hint matches lib/modes/"
+fi
+missing=""
+for m in $(printf '%s\n' "$hint" | tr '|' ' '); do
+  grep -Eq "/security ${m}([^a-z-]|\$)" "$guide" || missing="$missing $m"
+done
+if [ -n "$missing" ]; then
+  fail "modes: $guide never shows /security for:$missing"
+else
+  pass "modes: $guide shows every mode"
+fi
+
+# 3. Version: the Step 1 line names it, and every /security x.y.z agrees.
+version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' .claude-plugin/plugin.json | head -n 1)
+other=$(grep -o '/security [0-9][0-9.]*[0-9]' "$skill" | grep -vFx "/security $version" | sort -u | words)
+if [ -z "$version" ]; then
+  fail "version: no version in .claude-plugin/plugin.json"
+elif ! grep -Fq "\`Step 1 of 2 · /security $version: " "$skill"; then
+  fail "version: the Step 1 line of $skill does not say /security $version"
+elif [ -n "$other" ]; then
+  fail "version: $skill also names $other; plugin.json says $version"
+else
+  pass "version: $skill says /security $version"
+fi
+
+# 4. Every ${CLAUDE_PLUGIN_ROOT}/<path> named in skills/ exists.
+bad=""
+for p in $(grep -ho '[$]{CLAUDE_PLUGIN_ROOT}/[A-Za-z0-9._/-]*' skills/*/SKILL.md | sed 's|^[$]{CLAUDE_PLUGIN_ROOT}/||' | sort -u); do
+  [ -e "$p" ] || bad="$bad $p"
+done
+if [ -n "$bad" ]; then
+  fail "paths: skills/ names files that do not exist:$bad"
+else
+  pass "paths: every plugin path named in skills/ exists"
+fi
+
+# 5. lib/ never relies on ${CLAUDE_PLUGIN_ROOT}.
+if grep -rl 'CLAUDE_PLUGIN_ROOT' lib >/dev/null 2>&1; then
+  fail "lib: $(grep -rl 'CLAUDE_PLUGIN_ROOT' lib | words) use \${CLAUDE_PLUGIN_ROOT}, which is only filled in SKILL.md; name the script instead"
+else
+  pass "lib: no \${CLAUDE_PLUGIN_ROOT}"
+fi
+
+# 5a. The guard hook fails closed.
+# Measured on Claude Code 2.1.353: with onFailure "continue", or with the
+# field left out, a PreToolUse hook that times out, exits 1, exits 127 or dies
+# on a signal lets the tool call through, inside a subagent as well as in the
+# main session. Only "block" stops it, so the helper is unguarded without it.
+hooks=hooks/hooks.json
+if ! grep -Fq '"onFailure": "block"' "$hooks"; then
+  fail "guard hook: $hooks must set \"onFailure\": \"block\", or a guard that times out or crashes lets the helper act unguarded"
+elif grep -Fq '"onFailure": "continue"' "$hooks"; then
+  fail "guard hook: $hooks still sets \"onFailure\": \"continue\" somewhere"
+elif ! grep -Fq '"matcher": "*"' "$hooks"; then
+  fail "guard hook: $hooks must match every tool (\"matcher\": \"*\")"
+elif ! grep -Fq '${CLAUDE_PLUGIN_ROOT}' "$hooks" || ! grep -Fq '/scripts/guard' "$hooks"; then
+  fail "guard hook: $hooks must run \${CLAUDE_PLUGIN_ROOT}/scripts/guard"
+elif ! grep -Fq '"command": "/bin/bash"' "$hooks" ||
+     ! grep -Fq '"args": ["${CLAUDE_PLUGIN_ROOT}/scripts/guard"]' "$hooks"; then
+  fail "guard hook: $hooks must start the guard in exec form, \"command\": \"/bin/bash\" with \"args\": [\"\${CLAUDE_PLUGIN_ROOT}/scripts/guard\"], so the plugin path never passes through a shell and the guard needs no execute bit"
+elif grep -Fq '"shell"' "$hooks"; then
+  fail "guard hook: $hooks must not set \"shell\", which would put the plugin path back through a shell"
+else
+  pass "guard hook: the guard runs on every tool, through /bin/bash with no shell, and fails closed"
+fi
+
+# 6. Helper skills and the reviewer steps name only the scripts the guard
+# allows, unquoted.
+helpers="skills/look/SKILL.md skills/review/SKILL.md lib/reviewers.md"
+allowed=" guard-probe new-run change-scope closer-look git-read gh-read finalize search list-files "
+bad=""
+for n in $(grep -ho 'scripts/[A-Za-z0-9._-]*' $helpers | sed 's|^scripts/||' | sort -u); do
+  case "$allowed" in *" $n "*) ;; *) bad="$bad $n" ;; esac
+done
+# Every mention must carry the "/bin/bash " prefix the guard now requires.
+# The docs are all the model reads, so a mention without it teaches the one
+# form the guard blocks. Count mentions with and without the prefix.
+all_mentions=$(grep -ho '[^ `]*/scripts/[A-Za-z0-9._-]*' $helpers | wc -l | tr -d ' ')
+prefixed=$(grep -ho '/bin/bash [^ `]*/scripts/[A-Za-z0-9._-]*' $helpers | wc -l | tr -d ' ')
+if [ -n "$bad" ]; then
+  fail "helpers: look, review or lib/reviewers.md names scripts the guard blocks:$bad"
+elif grep -Eq "[\"']([$]\{CLAUDE_PLUGIN_ROOT\}|<plugin>)" $helpers; then
+  fail "helpers: look, review or lib/reviewers.md quotes a script path; the guard blocks quotes"
+elif [ "$all_mentions" != "$prefixed" ]; then
+  fail "helpers: look, review or lib/reviewers.md names a script without the \"/bin/bash \" prefix ($prefixed of $all_mentions mentions have it). The guard allows only \"/bin/bash <plugin folder>/scripts/<name>\", because a plugin copy may have no execute bits." \
+    "$(grep -n '[^ `]*/scripts/[A-Za-z0-9._-]*' $helpers | grep -v '/bin/bash [^ `]*/scripts/' | head -5)"
+else
+  pass "helpers: look, review and the reviewer steps name only allowed scripts, unquoted, each run as /bin/bash with its path ($prefixed mentions)"
+fi
+
+# The router runs setup-check in the main chat, where the guard does not
+# decide, but the execute bit is missing there too, so it uses the same form.
+if grep -q '`/bin/bash ${CLAUDE_PLUGIN_ROOT}/scripts/setup-check`' skills/security/SKILL.md; then
+  pass "router: /security setup runs setup-check as /bin/bash with its path"
+else
+  fail "router: skills/security/SKILL.md must run setup-check as \`/bin/bash \${CLAUDE_PLUGIN_ROOT}/scripts/setup-check\`, so it works in a plugin copy with no execute bits"
+fi
+
+# No plugin script may start a sibling script by path alone, and none may test
+# a sibling for the execute bit: both need a bit a copy may have lost. The
+# test is on the expansion itself, "$ROOT/scripts/<name>" or "$exe" in command
+# position, so it catches a bare call, a call inside (cd ... && ...) and a
+# call with an environment prefix (VAR=x "$ROOT/scripts/x") alike. A line is
+# in command position when the expansion opens the line or follows (, &&, ||,
+# ;, | or an assignment, and is not already preceded by /bin/bash.
+sibling_bad=""
+for f in scripts/*; do
+  [ -f "$f" ] || continue
+  while IFS= read -r line; do
+    case $line in \#*) continue ;; esac
+    # Every "$ROOT/scripts/..." or "$exe" use that is NOT preceded by /bin/bash.
+    printf '%s\n' "$line" | grep -Eq '"\$(ROOT/scripts/[A-Za-z0-9._${}-]*|exe)"' || continue
+    printf '%s\n' "$line" | grep -Eq '/bin/bash +"\$(ROOT/scripts/[A-Za-z0-9._${}-]*|exe)"' && continue
+    # A use inside [ ... ] or as a plain string (assignment, message) is fine;
+    # only a use in command position runs the file.
+    printf '%s\n' "$line" | grep -Eq '(^|\(|&&|\|\||;|\| )[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*"\$(ROOT/scripts/[A-Za-z0-9._${}-]*|exe)"' \
+      && sibling_bad="$sibling_bad $f:[${line#"${line%%[![:space:]]*}"}]"
+  done < "$f"
+  grep -Eq '^[^#]*\[ +-x +"\$(exe|ROOT)' "$f" && sibling_bad="$sibling_bad $f(-x-test)"
+done
+if [ -n "$sibling_bad" ]; then
+  fail "scripts: a script starts or tests a sibling in a way that needs an execute bit:$sibling_bad. Start it as /bin/bash with its path, and test it with -f and -r."
+else
+  pass "scripts: every script starts its siblings as /bin/bash with their path, and tests them for readability, not the execute bit"
+fi
+
+# 7. Lines passed between files.
+# contract <label> <exact text> <file>...: every file holds the text.
+contract() {
+  label=$1 text=$2; shift 2
+  miss=""
+  for f in "$@"; do grep -Fq -- "$text" "$f" 2>/dev/null || miss="$miss $f"; done
+  if [ -n "$miss" ]; then fail "contract: '$text' ($label) is missing from:$miss"; else pass "contract: $label"; fi
+}
+contract "setup OK line" 'Setup OK. /security is ready.' scripts/setup-check "$skill"
+contract "setup Problem lines" 'Problem:' scripts/setup-check "$skill"
+contract "setup Install lines" 'Install:' scripts/setup-check "$skill"
+contract "new-run asks for setup" 'setup: needed' scripts/new-run skills/look/SKILL.md
+contract "look asks the router for setup" 'Setup needed.' skills/look/SKILL.md "$skill"
+for field in 'Where:' 'Proof:' 'Done when:' 'You do:'; do
+  contract "fix flow reads $field" "$field" lib/templates/report.md "$skill"
+done
+plan=lib/templates/plan.md
+if grep -q '^Staging:' "$plan" || grep '^Run: ' "$plan" | grep -vq ' · Staging: '; then
+  fail "contract: every Run: line in $plan must end with ' · Staging: <path>', with no Staging: line of its own; the router hides only the Run: line"
+else
+  pass "contract: plan Run: lines carry Staging:"
+fi
+
+# 8. Words the engineer should not see.
+facing="README.md $guide lib/modes/help.md $plan $skill"
+hits=$(grep -inE "[\`\"']go[\`\"']" $facing | grep -v ':> ')
+if [ -n "$hits" ]; then
+  fail "words: engineer-facing text invites typing go:"
+  printf '%s\n' "$hits" | sed 's/^/      /'
+else
+  pass "words: no invitation to type go"
+fi
+if grep -nE '(^|[0-9]\. |- )Print ' "$skill" >/dev/null; then
+  fail "words: $skill says Print; say Write, so the model does not run echo"
+else
+  pass "words: the router never says Print"
+fi
+
+
+# 9. Reviewers: one registry of lens names, in lib/reviewers.md, that every
+# other file must agree with.
+rev=lib/reviewers.md
+lenses=$(awk '/^## Lenses/ { on = 1; next } /^## / { on = 0 } on && /^\| [a-z0-9-]+ \|/ { print $2 }' "$rev" | sort | words)
+sized=$(awk '/^## How many reviewers/ { on = 1; next } /^## / { on = 0 } on && /^\| / && !/^\| What|^\|---/ { n = split($0, c, "|"); print c[n - 1] }' "$rev" |
+  tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$' | sort -u | words)
+if [ -z "$lenses" ]; then
+  fail "reviewers: no lens names in the ## Lenses table of $rev"
+elif printf '%s\n' $lenses | grep -vEq '^[a-z0-9]+(-[a-z0-9]+)*$'; then
+  fail "reviewers: a lens name in $rev is not lowercase letters, digits and single dashes, so draft-<lens>.md may not pass the guard"
+elif [ "$sized" != "$lenses" ]; then
+  fail "reviewers: the How many reviewers table of $rev uses '$sized' but the Lenses table defines '$lenses'"
+else
+  pass "reviewers: every lens in $rev is defined once, used in a row, and safe as a file name"
+fi
+toomany=$(awk '/^## How many reviewers/ { on = 1; next } /^## / { on = 0 } on && /^\| / && !/^\| What|^\|---/ { n = split($0, c, "|"); if (split(c[n - 1], x, ",") > 5) print c[n - 1] }' "$rev")
+if [ -n "$toomany" ]; then
+  fail "reviewers: a row of $rev has more than 5 lenses; a run starts at most 5 reviewers at once:$toomany"
+else
+  pass "reviewers: no row has more than 5 lenses"
+fi
+router=$(sed -n 's/.*Keep only the reviewer names that are in this list: \([a-z0-9, -]*\)\..*/\1/p' "$skill" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$' | sort -u | words)
+if [ "$router" != "$lenses" ]; then
+  fail "reviewers: the router's list of names is '$router' but $rev defines '$lenses'"
+else
+  pass "reviewers: the router accepts exactly the lenses in $rev"
+fi
+bad=""
+for n in $(grep '^Run: ' "$plan" | sed -n 's/.* · Reviewers: \([^·]*\) · .*/\1/p' | tr ',' ' '); do
+  case " $lenses " in *" $n "*) ;; *) case $n in '<lens'*|'names>') ;; *) bad="$bad $n" ;; esac ;; esac
+done
+if [ -n "$bad" ]; then fail "reviewers: $plan names lenses that $rev does not define:$bad"; else pass "reviewers: $plan names only defined lenses"; fi
+if grep '^Run: ' "$plan" | grep -vq ' · Reviewers: '; then
+  fail "reviewers: every Run: line in $plan must carry ' · Reviewers: '"
+else
+  pass "reviewers: plan Run: lines carry Reviewers:"
+fi
+contract "Run: line Reviewers: field" 'Reviewers:' "$plan" skills/look/SKILL.md "$skill" skills/review/SKILL.md "$rev"
+contract "Run: line Scope: field" 'Scope:' "$plan" skills/look/SKILL.md lib/modes/review.md scripts/finalize
+contract "whole-codebase scope value" 'Scope: whole-codebase' "$plan" lib/modes/review.md scripts/finalize
+contract "reviewer draft file name" 'draft-<lens>.md' "$rev" scripts/finalize
+contract "checker reads each reviewer draft" 'draft-<name>.md' skills/review/SKILL.md
+contract "reviewer steps heading" 'Steps for a reviewer' "$rev" "$skill"
+contract "reviewers ask the router for setup" 'Setup needed.' "$rev" skills/review/SKILL.md "$skill"
+contract "change-scope line count" 'lines: <n>' scripts/change-scope "$rev" skills/look/SKILL.md
+contract "Found by: line" 'Found by: 2 of 3 reviewers' lib/templates/report.md skills/review/SKILL.md scripts/finalize
+contract "Step 2 line" 'reviewers are checking this in parallel, then a checker re-checks every finding (a few minutes)…' "$skill" "$guide"
+if grep -Eq 'scripts/(finalize|new-run)|[^-]draft\.md' "$rev"; then
+  fail "reviewers: $rev names finalize, new-run or draft.md; a reviewer writes only draft-<lens>.md and never finalizes"
+else
+  pass "reviewers: a reviewer never runs finalize or new-run, and never writes draft.md"
+fi
+
+# 10. Every reviewer, the checker and look run on Opus. A Sonnet reviewer
+# missed a real finding (the billing-manager role mismatch) in 3 of 3 runs on
+# the sample repo, and Opus found it in 5 of 5, so the model is pinned in
+# three places: the agent definition, each forked helper skill, and the
+# router's Agent calls.
+if grep -q '^model: opus$' agents/reviewer.md; then
+  pass "model: agents/reviewer.md pins Opus"
+else
+  fail "model: agents/reviewer.md must carry the frontmatter line 'model: opus', so every reviewer, look and the checker run on Opus"
+fi
+for f in skills/look/SKILL.md skills/review/SKILL.md; do
+  if grep -q '^model: opus$' "$f"; then
+    pass "model: $f pins Opus"
+  else
+    fail "model: $f must carry the frontmatter line 'model: opus'; a forked skill otherwise runs on the model of the chat that called it"
+  fi
+done
+if grep -Fq -- '- `model`: `opus`, for every name' "$skill"; then
+  pass "model: the router starts every reviewer on Opus"
+else
+  fail "model: step 5 of $skill must say '- \`model\`: \`opus\`, for every name'"
+fi
+live="$skill skills/look/SKILL.md skills/review/SKILL.md agents/reviewer.md $rev"
+hits=$(grep -rinE 'sonnet|haiku' $live lib scripts || true)
+if [ -n "$hits" ]; then
+  fail "model: a reviewer, the checker or the router names a model other than Opus:"
+  printf '%s\n' "$hits" | sed 's/^/      /'
+else
+  pass "model: no reviewer, checker or router file names Sonnet or Haiku"
+fi
+
+exit "$failed"

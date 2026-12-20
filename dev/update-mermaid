@@ -1,0 +1,125 @@
+#!/bin/bash
+# update-mermaid: vendor one pinned Mermaid release into lib/vendor/.
+#
+# Usage: dev/update-mermaid <version>     for example: dev/update-mermaid 11.17.2
+#        dev/update-mermaid -h
+#
+# scripts/md2html inlines lib/vendor/mermaid.min.js into report.html to draw
+# ```mermaid diagrams. This script is the only way that file should change:
+#   1. reads mermaid@<version> from the npm registry and checks that its
+#      name, version, license (MIT) and tarball URL are the expected ones;
+#   2. downloads the tarball and checks it against the registry's
+#      dist.integrity (sha512);
+#   3. extracts only package/dist/mermaid.min.js and package/LICENSE, and
+#      refuses either one if it is not a regular file;
+#   4. refuses a library that contains "<script" or "</script" in any case,
+#      because either would break out of the inline <script> element;
+#   5. replaces lib/vendor/mermaid.min.js and lib/vendor/LICENSE-mermaid.txt
+#      and rewrites lib/vendor/README.md with the package, version, source
+#      URL, checksums and license.
+#
+# Needs curl, jq, openssl and tar, and network access to registry.npmjs.org.
+# Writes only lib/vendor/. Review the diff before committing.
+#
+# Exit codes: 0 updated, 1 a download or check failed, 2 usage error.
+
+set -u
+LC_ALL=C
+export LC_ALL
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+if [ $# -eq 1 ] && [ "$1" = "-h" ]; then usage; exit 0; fi
+if [ $# -ne 1 ]; then usage >&2; exit 2; fi
+VERSION=$1
+case $VERSION in
+  *[!0-9.]* | .* | *. | *..* | '') echo "update-mermaid: $VERSION is not a release version such as 11.17.2." >&2; exit 2 ;;
+esac
+[ "$(printf '%s' "$VERSION" | tr -cd . | wc -c | tr -d ' ')" = 2 ] ||
+  { echo "update-mermaid: $VERSION is not a release version such as 11.17.2." >&2; exit 2; }
+
+for tool in curl jq openssl tar; do
+  command -v "$tool" > /dev/null || { echo "update-mermaid: $tool is not installed." >&2; exit 1; }
+done
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P) || exit 2
+VENDOR=$ROOT/lib/vendor
+REGISTRY=https://registry.npmjs.org
+WANT_TARBALL=$REGISTRY/mermaid/-/mermaid-$VERSION.tgz
+
+die() { echo "update-mermaid: $1" >&2; exit 1; }
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/update-mermaid.XXXXXX") || die "cannot make a temporary folder."
+trap 'rm -rf "$WORK"' EXIT
+fetch() { curl -fsSL --proto '=https' --tlsv1.2 --max-time 120 -o "$2" "$1" || die "could not download $1."; }
+
+# 1. Registry metadata for this one version.
+fetch "$REGISTRY/mermaid/$VERSION" "$WORK/meta.json"
+field() { jq -er "$1" "$WORK/meta.json" 2> /dev/null || die "the registry record has no $1."; }
+[ "$(field .name)" = mermaid ] || die "the registry record is not for the mermaid package."
+[ "$(field .version)" = "$VERSION" ] || die "the registry record is not for version $VERSION."
+LICENSE=$(field .license)
+[ "$LICENSE" = MIT ] || die "mermaid $VERSION is licensed $LICENSE, not MIT; check the new license before vendoring it."
+TARBALL=$(field .dist.tarball)
+[ "$TARBALL" = "$WANT_TARBALL" ] || die "the tarball URL is $TARBALL, not $WANT_TARBALL."
+INTEGRITY=$(field .dist.integrity)
+case $INTEGRITY in sha512-*) ;; *) die "dist.integrity is not a sha512 value: $INTEGRITY" ;; esac
+
+# 2. The tarball, checked against dist.integrity.
+fetch "$TARBALL" "$WORK/package.tgz"
+GOT=sha512-$(openssl dgst -sha512 -binary "$WORK/package.tgz" | openssl base64 -A)
+[ "$GOT" = "$INTEGRITY" ] || die "the tarball is $GOT, but the registry says $INTEGRITY."
+
+# 3. Only the two files we ship, as regular files.
+mkdir "$WORK/x" || die "cannot make a temporary folder."
+tar -xzf "$WORK/package.tgz" -C "$WORK/x" package/dist/mermaid.min.js package/LICENSE 2> "$WORK/err" ||
+  die "could not extract the library and license: $(head -1 "$WORK/err")"
+JS=$WORK/x/package/dist/mermaid.min.js
+LIC=$WORK/x/package/LICENSE
+for f in "$JS" "$LIC"; do
+  if [ -L "$f" ] || [ ! -f "$f" ]; then die "${f#"$WORK/x/"} in the tarball is not a regular file."; fi
+done
+
+# 4. Nothing that could end or confuse the inline <script> element.
+if grep -qiE '</?script' "$JS"; then die "mermaid.min.js contains <script or </script, so md2html cannot inline it."; fi
+
+# 5. Install and record.
+SHA256=$(openssl dgst -sha256 "$JS" | sed 's/^.*= //')
+SHA512=$(openssl dgst -sha512 "$JS" | sed 's/^.*= //')
+CSP=sha256-$(openssl dgst -sha256 -binary "$JS" | openssl base64 -A)
+BYTES=$(wc -c < "$JS" | tr -d ' ')
+mkdir -p "$VENDOR" || die "cannot create $VENDOR."
+cp "$JS" "$WORK/mermaid.min.js" && cp "$LIC" "$WORK/LICENSE-mermaid.txt" || die "cannot copy the files."
+cat > "$WORK/README.md" << EOF || die "cannot write README.md."
+# Vendored code
+
+Written by \`dev/update-mermaid\`. Do not edit these files by hand: run
+\`dev/update-mermaid <version>\` and review the diff.
+
+## Mermaid
+
+\`scripts/md2html\` inlines \`mermaid.min.js\` into \`report.html\` to draw the
+diagrams that reports write in mermaid code blocks. The page allows only that
+script and md2html's small start-up script, by their SHA-256 hashes, in its
+Content-Security-Policy.
+
+| | |
+|---|---|
+| Package | \`mermaid\` on npm |
+| Version | $VERSION |
+| Source | $TARBALL |
+| Tarball integrity (npm dist.integrity) | \`$INTEGRITY\` |
+| File | \`mermaid.min.js\` from \`package/dist/mermaid.min.js\`, $BYTES bytes |
+| SHA-256 | \`$SHA256\` |
+| SHA-512 | \`$SHA512\` |
+| CSP hash | \`'$CSP'\` |
+| License | $LICENSE, text in \`LICENSE-mermaid.txt\` (from \`package/LICENSE\`) |
+
+The tarball was checked against the registry's integrity value before the
+file was extracted.
+EOF
+mv -f "$WORK/mermaid.min.js" "$VENDOR/mermaid.min.js" &&
+  mv -f "$WORK/LICENSE-mermaid.txt" "$VENDOR/LICENSE-mermaid.txt" &&
+  mv -f "$WORK/README.md" "$VENDOR/README.md" || die "cannot write into $VENDOR."
+chmod 644 "$VENDOR/mermaid.min.js" "$VENDOR/LICENSE-mermaid.txt" "$VENDOR/README.md"
+echo "update-mermaid: lib/vendor/ now holds mermaid $VERSION ($BYTES bytes, sha256 $SHA256)."
+exit 0

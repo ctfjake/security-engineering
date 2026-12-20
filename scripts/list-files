@@ -1,0 +1,171 @@
+#!/bin/bash
+# list-files: list the files and folders of the repo for the /security helper.
+#
+# Usage:
+#   list-files [<path>] [--depth <N>]
+#   list-files -h                  print this help
+#
+# Lists what is under <path>, a folder given relative to the repo root (the
+# default is the root), down to N levels (default 3, at most 6). One entry per
+# line, sorted, as a path relative to the repo root; a folder ends in "/". At
+# most 500 lines, then "TRUNCATED <n> more". Prints NONE if there is nothing.
+#
+# The repo is the nearest folder at or above the current one that holds .git.
+# <path> must exist inside it and may not contain "..", pass through .git (in
+# any letter case) or pass through a symbolic link. An absolute path is taken
+# only when it starts with the repo root. Arguments starting with "-" other
+# than --depth (and -h first) are refused.
+#
+# Left out of the listing:
+#   - folders named .git, node_modules, vendor, dist or build (naming one as
+#     <path> lists it, except .git)
+#   - symbolic links, which are never followed, and anything that is not a
+#     regular file or a folder
+#   - binary files (grep -I decides: a NUL byte near the start) and files over
+#     1 MiB
+# Names are printed safely: control characters, newline included, become "?",
+# and Unicode direction controls are removed, so a name cannot forge a line.
+#
+# search sources this file for the shared walk and checks.
+#
+# Exit codes: 0 listed something; 1 nothing to list; 2 usage error or refusal
+# (not in a repo, bad path, unknown option). Read-only.
+
+LC_ALL=C
+export LC_ALL
+PATH=/usr/bin:/bin
+export PATH
+unset CDPATH GREP_OPTIONS GREP_COLOR GREP_COLORS
+IFS=$' \t\n'
+
+LF_NAME=list-files
+LF_MAX_BYTES=1048576
+
+lf_usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+# Remove terminal control characters (NUL included; tab and newline kept),
+# C1 controls and Unicode direction controls. The sed loop runs until nothing
+# is left, so removing one character cannot join bytes into a new one.
+lf_clean() {
+  tr -d '\000-\010\013-\037\177' |
+    sed -E -e ':a' -e $'s/\302[\200-\237]|\342\200[\216\217\252-\256]|\342\201[\246-\251]|\330\234//g' -e 'ta'
+}
+
+lf_refuse() { printf '%s: %s\n' "$LF_NAME" "$1" | lf_clean >&2; exit 2; }
+
+# Set LF_ROOT to the nearest folder at or above the current one holding .git.
+# Runs no git, so settings in an untrusted repo cannot run anything.
+lf_find_root() {
+  local d
+  d=$(pwd -P) || lf_refuse "cannot read the current folder"
+  while :; do
+    if [ -e "$d/.git" ]; then LF_ROOT=$d; return 0; fi
+    [ "$d" = / ] && break
+    d=${d%/*}
+    [ -n "$d" ] || d=/
+  done
+  lf_refuse "not inside a git repo: no .git at or above $(pwd -P). Run /security from inside the repo."
+}
+
+# lf_path <path>: check a path argument. Sets LF_REL to it relative to the
+# repo root ("" for the root) and LF_KIND to dir or file, or refuses.
+lf_path() {
+  local p=$1 part target dir parts
+  case $p in
+    *[[:cntrl:]]*) lf_refuse "the path has control characters" ;;
+    "$LF_ROOT") p= ;;
+    "$LF_ROOT"/*) p=${p#"$LF_ROOT"/} ;;
+    /*) lf_refuse "$p is not inside the repo. Give a path relative to the repo root, such as src/api." ;;
+  esac
+  LF_REL=
+  IFS=/ read -r -a parts <<<"$p"
+  for part in "${parts[@]}"; do
+    case $part in
+      '' | .) continue ;;
+      ..) lf_refuse "the path may not contain .." ;;
+      .[Gg][Ii][Tt]) lf_refuse "the path may not be or pass through .git" ;;
+    esac
+    LF_REL=${LF_REL:+$LF_REL/}$part
+    [ ! -L "$LF_ROOT/$LF_REL" ] || lf_refuse "$LF_REL is a symbolic link, and links are never followed"
+  done
+  target=$LF_ROOT${LF_REL:+/$LF_REL}
+  if [ -d "$target" ]; then
+    LF_KIND=dir dir=$target
+  elif [ -f "$target" ]; then
+    LF_KIND=file dir=${target%/*}
+  elif [ -e "$target" ]; then
+    lf_refuse "$LF_REL is not a regular file or folder"
+  else
+    lf_refuse "$LF_REL does not exist in the repo"
+  fi
+  dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || lf_refuse "cannot open ${LF_REL:-the repo root}"
+  case $dir in
+    "$LF_ROOT" | "$LF_ROOT"/*) ;;
+    *) lf_refuse "$LF_REL resolves outside the repo" ;;
+  esac
+}
+
+# lf_walk <start> <dirs|files|empty> [find depth options]: print the entries
+# under <start> NUL-separated, from the repo root. Folders named .git (any
+# case), node_modules, vendor, dist or build are pruned; links are never
+# followed; files are regular and at most LF_MAX_BYTES.
+lf_walk() {
+  local start=$1 kind=$2 t
+  shift 2
+  case $kind in
+    dirs) t=(-type d) ;;
+    files) t=(-type f ! -size "+${LF_MAX_BYTES}c") ;;
+    empty) t=(-type f -empty) ;;
+  esac
+  find -P "$start" "$@" \( -iname .git -o -type d \( -name node_modules -o -name vendor -o -name dist -o -name build \) \) \
+    -prune -o "${t[@]}" -print0 2>/dev/null
+}
+
+# NUL-separated "./" names in, one safe name per line out, "./" removed.
+lf_names() {
+  tr '\001-\037\177' '?' | tr '\000' '\n' | lf_clean | sed 's|^\./||'
+}
+
+lf_main() {
+  local path= depth=3 have_path= have_depth= start
+  case ${1:-} in -h | --help) lf_usage; exit 0 ;; esac
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --depth)
+        [ -z "$have_depth" ] || lf_refuse "--depth is given twice"
+        case ${2:-} in
+          [1-6]) depth=$2 ;;
+          *) lf_refuse "--depth needs a number from 1 to 6" ;;
+        esac
+        have_depth=1
+        shift 2
+        ;;
+      -*) lf_refuse "unknown option $1. Usage: list-files [<path>] [--depth <1 to 6>]" ;;
+      *)
+        [ -z "$have_path" ] || lf_refuse "give at most one path"
+        path=$1 have_path=1
+        shift
+        ;;
+    esac
+  done
+  lf_find_root
+  lf_path "$path"
+  [ "$LF_KIND" = dir ] || lf_refuse "$LF_REL is a file, not a folder. Read it instead."
+  cd -P -- "$LF_ROOT" || lf_refuse "cannot open the repo root"
+  start=.${LF_REL:+/$LF_REL}
+  {
+    lf_walk "$start" dirs -mindepth 1 -maxdepth "$depth" | lf_names | sed 's|$|/|'
+    lf_walk "$start" files -mindepth 1 -maxdepth "$depth" |
+      xargs -0 -r grep -l -I --null -e '' -- 2>/dev/null | lf_names
+    lf_walk "$start" empty -mindepth 1 -maxdepth "$depth" | lf_names
+  } | sort | awk 'NR <= 500 { print }
+    END {
+      if (NR == 0) { print "NONE"; exit 1 }
+      if (NR > 500) print "TRUNCATED " NR - 500 " more"
+    }'
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  lf_main "$@"
+  exit $?
+fi

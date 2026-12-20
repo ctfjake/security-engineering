@@ -1,0 +1,181 @@
+#!/bin/bash
+# closer-look: point the /security helper at the parts of a change that need a closer look.
+#
+# Usage: closer-look [--base <ref>]
+#        closer-look -h
+#
+# Takes the changed files from change-scope (same base rules, same files) and
+# matches every pattern in lib/closer-look-patterns.txt (area<TAB>extended
+# regex, matched with grep -E -i) against:
+#   - each changed file's path, reported as line 0;
+#   - each added line: for a tracked file, the diff of the working tree against
+#     the merge-base; for an untracked text file, every line;
+#   - each removed line, reported under the area weakened-control at the line
+#     of the new file where the removal happened (line 0 if the file is gone or
+#     empty). Patterns of the areas secrets, lint-suppression, safety-claim and
+#     weakened-control are not applied to removed lines, since removing those
+#     weakens nothing.
+# Binary files and symbolic links are matched by name only.
+#
+# Output: NONE, or MATCHES then one line per match, grouped by file:
+#   <file>:<line><TAB><area>
+# File names are quoted as change-scope prints them.
+#
+# Git is called only through git-read. Read-only.
+#
+# Exit codes: 0 NONE; 1 MATCHES; 2 usage error, bad pattern file, not a git
+#             repository, no base found, or git error; 127 git is not installed.
+
+case ${BASH_SOURCE[0]} in */*) cl_here=${BASH_SOURCE[0]%/*} ;; *) cl_here=. ;; esac
+cl_here=$(CDPATH= cd -- "$cl_here" && pwd -P) || exit 2
+. "$cl_here/change-scope" || exit 2
+
+CL_PATTERNS=$cl_here/../lib/closer-look-patterns.txt
+CL_REMOVAL_SKIP=' secrets lint-suppression safety-claim weakened-control '
+
+cl_err() {
+	printf 'closer-look: %s\n' "$*" | gr_sanitize >&2
+}
+
+# Read the registry into CL_AREAS / CL_RES.
+cl_load_patterns() {
+	local n=0 line area re
+	CL_AREAS=()
+	CL_RES=()
+	if [ ! -r "$CL_PATTERNS" ]; then
+		cl_err "cannot read $CL_PATTERNS. Reinstall the plugin."
+		return 2
+	fi
+	while IFS= read -r line || [ -n "$line" ]; do
+		n=$((n + 1))
+		case $line in '' | '#'*) continue ;; esac
+		area=${line%%$'\t'*}
+		re=${line#*$'\t'}
+		case $area in
+		'' | -* | *[!a-z-]*) area= ;;
+		esac
+		case $re in *$'\t'*) re= ;; esac
+		if [ "$area" = "$line" ] || [ -z "$area" ] || [ -z "$re" ]; then
+			cl_err "line $n of closer-look-patterns.txt is not <area><TAB><regex> with a lower-case area. Fix that line."
+			return 2
+		fi
+		CL_AREAS+=("$area")
+		CL_RES+=("$re")
+	done <"$CL_PATTERNS"
+	if [ ${#CL_AREAS[@]} -eq 0 ]; then
+		cl_err "closer-look-patterns.txt has no patterns. Reinstall the plugin."
+		return 2
+	fi
+	return 0
+}
+
+# Diff parser: writes added and removed lines to the content file, and
+# "A|R<TAB><file>:<line>" to the where file, row for row.
+CL_AWK_DIFF='
+BEGIN { q = ENVIRON["CL_Q"]; c = ENVIRON["CL_C"]; w = ENVIRON["CL_W"]; ex = ENVIRON["CL_EXISTS"] + 0; inh = 0 }
+/^@@ / {
+	inh = 1
+	h = $0
+	sub(/^@@ -[0-9]+(,[0-9]+)? \+/, "", h)
+	n = h; sub(/[^0-9].*$/, "", n); nl = n + 0
+	rpos = nl
+	if (rpos == 0) rpos = ex ? 1 : 0
+	if (!ex) rpos = 0
+	next
+}
+!inh { next }
+/^\+/ { s = substr($0, 2); sub(/\r$/, "", s); print s >> c; print "A\t" q ":" nl >> w; nl++; next }
+/^-/ { s = substr($0, 2); sub(/\r$/, "", s); print s >> c; print "R\t" q ":" rpos >> w; next }
+/^\\/ { next }
+{ nl++ }
+'
+
+CL_AWK_FILE='
+{ sub(/\r$/, ""); print >> ENVIRON["CL_C"]; print "A\t" ENVIRON["CL_Q"] ":" NR >> ENVIRON["CL_W"] }
+'
+
+# Build the content file (one subject per row) and the where file (kind and
+# location per row). Kinds: N name, A added line, R removed line.
+cl_build_rows() {
+	local i p q subject exists
+	export CL_C=$CS_TMP/content CL_W=$CS_TMP/where
+	: >"$CL_C"
+	: >"$CL_W"
+	i=0
+	while [ $i -lt ${#CS_PATHS[@]} ]; do
+		p=${CS_PATHS[$i]}
+		cs_quote "$p"
+		q=$REPLY
+		subject=${p//$'\n'/ }
+		subject=${subject//$'\r'/ }
+		printf '%s\n' "$subject" >>"$CL_C"
+		printf 'N\t%s:0\n' "$q" >>"$CL_W"
+		if [ "${CS_BINARY[$i]}" = 1 ]; then
+			:
+		elif [ "${CS_UNTRACKED[$i]}" = 1 ]; then
+			if [ -f "./$p" ] && [ ! -L "./$p" ]; then
+				tr -d '\000' <"./$p" | CL_Q=$q awk "$CL_AWK_FILE" || return 2
+			fi
+		else
+			exists=0
+			[ -s "./$p" ] && exists=1
+			gr_run diff -U0 --no-renames "$CS_MB" -- "$p" >"$CS_TMP/patch" || return 2
+			CL_Q=$q CL_EXISTS=$exists awk "$CL_AWK_DIFF" <"$CS_TMP/patch" || return 2
+		fi
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# Run each pattern once over all rows, then join rows back to locations.
+cl_match() {
+	local k rc
+	: >"$CS_TMP/hits"
+	k=0
+	while [ $k -lt ${#CL_RES[@]} ]; do
+		grep -a -n -i -E -e "${CL_RES[$k]}" "$CS_TMP/content" >"$CS_TMP/g"
+		rc=$?
+		case $rc in
+		0) awk -F: -v a="${CL_AREAS[$k]}" '{ print $1 "\t" a }' "$CS_TMP/g" >>"$CS_TMP/hits" ;;
+		1) ;;
+		*)
+			cl_err "the pattern \"${CL_RES[$k]}\" (area ${CL_AREAS[$k]}) is not a valid extended regex. Fix it in closer-look-patterns.txt."
+			return 2
+			;;
+		esac
+		k=$((k + 1))
+	done
+	sort -t "$(printf '\t')" -k1,1n -k2,2 -u "$CS_TMP/hits" >"$CS_TMP/hits.s"
+	awk -F'\t' -v skip="$CL_REMOVAL_SKIP" '
+		NR == FNR { kind[NR] = $1; loc[NR] = $2; next }
+		{
+			a = $2
+			if (kind[$1] == "R") { if (index(skip, " " a " ")) next; a = "weakened-control" }
+			line = loc[$1] "\t" a
+			if (!(line in seen)) { seen[line] = 1; print line }
+		}' "$CS_TMP/where" "$CS_TMP/hits.s" >"$CS_TMP/out"
+}
+
+cl_main() {
+	case ${1-} in -h | --help)
+		gr_usage "${BASH_SOURCE[0]}"
+		return 0
+		;;
+	esac
+	cs_setup "$@" || return $?
+	cl_load_patterns || return 2
+	cl_build_rows || return 2
+	cl_match || return 2
+	if [ -s "$CS_TMP/out" ]; then
+		echo MATCHES
+		cat "$CS_TMP/out"
+		return 1
+	fi
+	echo NONE
+	return 0
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	cl_main "$@"
+	exit $?
+fi

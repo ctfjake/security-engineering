@@ -1,0 +1,430 @@
+#!/bin/bash
+# setup-check: check that the /security guard can protect this machine.
+#
+# Usage:
+#   setup-check             run every check from the project folder
+#   setup-check --verbose   list every check with PASS, FAIL or SKIP
+#   setup-check -h          print this help
+#
+# The checks:
+#   - jq is installed (the guard needs it to read tool calls)
+#   - Claude Code is 2.1.295 or later (skipped when the claude command is
+#     not on PATH)
+#   - the plugin is installed whole: scripts/guard is there and readable
+#     (every /security script is started as /bin/bash with its path, so none
+#     of them needs an execute bit) and .claude-plugin/plugin.json names a
+#     version
+#   - hooks are not switched off: no "disableAllHooks" or
+#     "allowManagedHooksOnly" set to true in user, project, local or
+#     managed settings files
+#   - the guard decides nine sample tool calls correctly: it blocks Edit and
+#     "echo canary" in the helper, allows "/bin/bash <plugin>/scripts/new-run"
+#     in the helper, blocks that same script named on its own without
+#     /bin/bash and blocks a bash option slipped in before it, proves it is
+#     on by writing the marker guard-probe reads, leaves Read of repo files
+#     in the helper to normal permissions, asks before WebFetch in the
+#     helper, and leaves Edit outside the helper alone
+#   - the guard decides each of those sample calls well inside the time
+#     Claude Code gives it (the timeout in hooks/hooks.json), because a guard
+#     that is stopped mid-decision blocks the call it was deciding, which
+#     during a review would block the helper's own first command
+#
+# When every check passes, it saves the setup record ~/.security/setup-ok
+# (folder mode 700, file mode 600) holding "version=<plugin version>", and
+# prints one line:
+#   Setup OK. /security is ready.
+# new-run reads the record to tell whether setup has to run first.
+#
+# When a check fails, it removes the setup record and prints nothing for
+# the checks that passed. For each problem it prints a "Problem: <what is
+# wrong>" line, then one of:
+#   Install: <command>   a missing tool that Homebrew installs
+#   Fix: <step>          anything else, for a person to do
+# A failure caused by a problem already shown (such as settings that cannot
+# be read without jq) is left out.
+#
+# --verbose prints one PASS, FAIL or SKIP line per check instead, with no
+# "Setup OK" line. It saves or removes the setup record the same way.
+#
+# Exit codes: 0 every check passed or was skipped; 1 a check failed;
+# 2 usage error. Writes only ~/.security and the setup record in it.
+#
+# SECURITY_MANAGED_SETTINGS_DIR, if set, replaces the managed settings
+# folder (/Library/Application Support/ClaudeCode). The tests use it.
+
+LC_ALL=C
+export LC_ALL
+unset CDPATH
+umask 077
+
+MIN_VERSION='2.1.295'
+REVIEWER='security-engineering:reviewer'
+
+usage() { /usr/bin/awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+VERBOSE=0
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --verbose) VERBOSE=1 ;;
+  '') ;;
+  *) usage >&2; exit 2 ;;
+esac
+[ $# -le 1 ] || { usage >&2; exit 2; }
+
+ROOT=$(cd "$(/usr/bin/dirname "$0")/.." && pwd) || { echo "Problem: cannot find the plugin folder." >&2; exit 2; }
+GUARD="$ROOT/scripts/guard"
+
+FAILED=0
+pass() { [ "$VERBOSE" = 0 ] || printf 'PASS  %s\n' "$1"; }
+skip() { [ "$VERBOSE" = 0 ] || printf 'SKIP  %s\n' "$1"; }
+# fail <problem> <Install or Fix> <what to do>: report a failed check.
+fail() {
+  FAILED=1
+  if [ "$VERBOSE" = 1 ]; then
+    printf 'FAIL  %s %s: %s\n' "$1" "$2" "$3"
+  else
+    printf 'Problem: %s\n%s: %s\n' "$1" "$2" "$3"
+  fi
+}
+# also_fail: like fail, for a failure caused by a problem already shown.
+# Only --verbose lists it.
+also_fail() { if [ "$VERBOSE" = 1 ]; then fail "$@"; else FAILED=1; fi; }
+
+# clean <text>: drop control characters and Unicode direction overrides
+# (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) before
+# printing text that came from outside.
+BIDI=$(printf '\330\234|\342\200[\216\217\252-\256]|\342\201[\246-\251]')
+clean() { printf '%s' "$1" | /usr/bin/tr -d '\000-\037\177' | /usr/bin/sed -E "s/$BIDI//g"; }
+
+# 1. jq
+JQ=$(command -v jq 2>/dev/null)
+NO_JQ='jq is not installed. /security needs this small JSON tool to check every action of its reviewing helper.'
+if [ -n "$JQ" ]; then
+  pass "jq is installed: $(clean "$JQ")"
+elif command -v brew >/dev/null 2>&1; then
+  fail "$NO_JQ" Install 'brew install jq'
+else
+  fail "$NO_JQ" Fix 'Install Homebrew from https://brew.sh, then run: brew install jq'
+fi
+
+# 2. Claude Code version
+UPDATE='Run claude update, then start a new Claude Code session.'
+if command -v claude >/dev/null 2>&1; then
+  raw=$(claude --version 2>/dev/null | /usr/bin/head -n 1)
+  shown=$(clean "$raw")
+  nums=$(printf '%s' "$raw" | /usr/bin/sed -n -E 's/^[^0-9]*([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p')
+  if [ -z "$nums" ]; then
+    fail "Cannot read the Claude Code version from \"claude --version\" (it printed: $shown)." Fix "$UPDATE"
+  else
+    set -- $nums
+    have="$1.$2.$3"
+    old=0
+    for want in 2 1 295; do
+      if [ "$1" -gt "$want" ]; then break; fi
+      if [ "$1" -lt "$want" ]; then old=1; break; fi
+      shift
+    done
+    if [ "$old" = 0 ]; then
+      pass "Claude Code $have is $MIN_VERSION or later"
+    else
+      fail "Claude Code $have is older than $MIN_VERSION, which /security needs." Fix "$UPDATE"
+    fi
+  fi
+else
+  skip "Claude Code version: the claude command is not on PATH here. Check that \"claude --version\" shows $MIN_VERSION or later."
+fi
+
+# 3. The plugin install: the guard file is there to read, and a version.
+# Claude Code starts the guard as /bin/bash <guard path>, so bash only has to
+# read the file. The execute bit is not needed and is not checked, because a
+# copy or an archive that drops it must not fail setup.
+GUARD_OK=0
+if [ -f "$GUARD" ] && [ -r "$GUARD" ]; then
+  GUARD_OK=1
+  pass "the guard script is there and can be read"
+else
+  fail "The guard script $(clean "$GUARD") is missing or cannot be read, so nothing protects you during a review." Fix "Reinstall the security-engineering plugin."
+fi
+VERSION=$(/usr/bin/sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/.claude-plugin/plugin.json" 2>/dev/null | /usr/bin/head -n 1)
+case "$VERSION" in
+  ''|*[!0-9A-Za-z.+-]*) VERSION=
+    fail "Cannot read the plugin version from $(clean "$ROOT")/.claude-plugin/plugin.json." Fix "Reinstall the security-engineering plugin." ;;
+  *) pass "the plugin version is $VERSION" ;;
+esac
+
+# 4. settings that switch hooks off
+here=$(pwd -P)
+project=$here
+d=$here
+while :; do
+  if [ -e "$d/.git" ]; then project=$d; break; fi
+  [ "$d" = / ] && break
+  d=$(/usr/bin/dirname "$d")
+done
+managed=${SECURITY_MANAGED_SETTINGS_DIR:-/Library/Application Support/ClaudeCode}
+user_dir=${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}
+
+set -- "$user_dir/settings.json" \
+  "$here/.claude/settings.json" "$here/.claude/settings.local.json"
+[ "$project" != "$here" ] && set -- "$@" "$project/.claude/settings.json" "$project/.claude/settings.local.json"
+set -- "$@" "$managed/managed-settings.json"
+for f in "$managed/managed-settings.d"/*.json; do
+  [ -e "$f" ] && set -- "$@" "$f"
+done
+
+checked=0
+bad_settings=0
+for f in "$@"; do
+  [ -e "$f" ] || continue
+  checked=$((checked + 1))
+  shown=$(clean "$f")
+  if [ -z "$JQ" ]; then
+    also_fail "Cannot read $shown without jq." Fix "Install jq first."
+    bad_settings=1
+    continue
+  fi
+  keys=$(jq -r '
+    [ ("disableAllHooks", "allowManagedHooksOnly") as $k
+      | select(.[$k] == true or .[$k] == "true") | $k ]
+    | "KEYS " + join(" ")' "$f" 2>/dev/null)
+  case "$keys" in
+    'KEYS ') ;;
+    'KEYS '*)
+      k=${keys#KEYS }
+      k=${k// / and }
+      fix="Remove $k from $shown."
+      case "$f" in "$managed"/*) fix="Ask your administrator to remove $k from $shown." ;; esac
+      fail "$shown sets $k to true, which stops the /security guard from running." Fix "$fix"
+      bad_settings=1 ;;
+    *)
+      fail "$shown is not a valid JSON object, so setup cannot tell whether it switches the /security guard off." Fix "Correct the JSON in $shown."
+      bad_settings=1 ;;
+  esac
+done
+[ "$bad_settings" = 0 ] && pass "hooks are not switched off in settings (settings files checked: $checked)"
+
+# 5. The folder /security keeps its files in. It is checked before the guard
+# samples below, because one of them has the guard write the guard-live
+# marker there: a folder that is a link, or not yours, would otherwise show
+# up as a wrong guard decision, and the fix for that is a different one.
+home=${HOME:-}
+while [ "${home%/}" != "$home" ]; do home=${home%/}; done
+case "$home" in /*) ;; *) home= ;; esac
+case "$home" in *[[:cntrl:]]*) home= ;; esac
+[ -d "$home" ] || home=
+SEC="$home/.security"
+MARKER="$SEC/setup-ok"
+SEC_OK=0
+if [ -z "$home" ]; then
+  fail "HOME is not set to your home folder, so /security cannot save that setup passed." Fix "Set HOME to your home folder, then start Claude Code again."
+elif [ -L "$SEC" ] || { [ -e "$SEC" ] && [ ! -d "$SEC" ]; }; then
+  fail "$(clean "$SEC") is a symbolic link or a file. /security keeps its files there and needs a plain folder." Fix "Remove $(clean "$SEC")."
+elif ! { [ -d "$SEC" ] || /bin/mkdir "$SEC" 2>/dev/null; } || [ ! -O "$SEC" ] || ! /bin/chmod 700 "$SEC" 2>/dev/null; then
+  fail "$(clean "$SEC") is not a folder you own." Fix "Make $(clean "$SEC") yours, or remove it."
+else
+  SEC_OK=1
+  pass "$(clean "$SEC") is a folder you own"
+fi
+
+# How long Claude Code gives the guard, from the plugin's own hook settings.
+# It is read before the sample calls, because each of those calls is given the
+# same number of seconds and then killed. With no readable number the calls get
+# 10 seconds, and check 6a below reports that the number could not be read.
+HOOKS="$ROOT/hooks/hooks.json"
+HOOK_TIMEOUT=
+if [ -n "$JQ" ] && [ -f "$HOOKS" ]; then
+  HOOK_TIMEOUT=$("$JQ" -r '.hooks.PreToolUse[0].hooks[0].timeout // empty' "$HOOKS" 2>/dev/null)
+fi
+case "$HOOK_TIMEOUT" in
+  ''|*[!0-9]*|0) HOOK_TIMEOUT= ;;
+esac
+HOOK_LIMIT=${HOOK_TIMEOUT:-10}
+
+# 6. guard decisions on sample calls
+json_text() { s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+call() { # agent_type ("" for none), tool name, tool_input JSON
+  agent=
+  [ -n "$1" ] && agent="\"agent_id\":\"setup-check\",\"agent_type\":$(json_text "$1"),"
+  printf '{"session_id":"setup-check","hook_event_name":"PreToolUse",%s"tool_name":"%s","tool_input":%s,"tool_use_id":"setup-check"}' "$agent" "$2" "$3"
+}
+# The guard is started the same way Claude Code starts it, as /bin/bash with
+# the guard's path, so these probes hold even when the file has no execute bit.
+# Two more things follow Claude Code. Each call is timed, in whole seconds,
+# and the slowest is kept, because a guard that decides right but slowly is
+# stopped by its own hook, which blocks the very call it was deciding, while a
+# check that only looked at decisions would still say all was well. And each
+# call is given the hook's own number of seconds and then killed, so a guard
+# that never answers cannot hang this check as well; a killed call is counted
+# as not answering. SLOWEST starts below zero so "no call was timed" is its
+# own state.
+SLOWEST=-1
+NOANSWER=0
+LAST_NOANSWER=0
+run_guard() {
+  g_start=$(/bin/date +%s 2>/dev/null)
+  # The guard runs in the background with a sleeper beside it that kills it at
+  # the limit. The sleeper's own output goes nowhere, or the command
+  # substitution below would wait for the sleeper as well as for the guard.
+  # The tool call reaches the guard through fd 3, because a background
+  # command's standard input is /dev/null unless it is given one, and a guard
+  # reading nothing would decide every call is not the helper's. The group's
+  # own messages (bash announces a killed job) go nowhere.
+  # "set -m" puts the guard in a process group of its own, so the whole group
+  # can be killed. Killing the guard alone would leave a command it started
+  # holding the pipe this output is read from, and the read would wait for
+  # that command instead.
+  OUT=$(printf '%s' "$1" | {
+    set -m
+    exec 3<&0
+    CLAUDE_PLUGIN_ROOT="$ROOT" /bin/bash "$GUARD" <&3 2>/dev/null &
+    g_pid=$!
+    set +m
+    { /bin/sleep "${HOOK_LIMIT:-10}"; /bin/kill -9 -"$g_pid" 2>/dev/null; } >/dev/null 2>&1 &
+    g_watch=$!
+    wait "$g_pid"
+    g_rc=$?
+    /bin/kill "$g_watch" 2>/dev/null
+    exit "$g_rc"
+  } 2>/dev/null)
+  RC=$?
+  # A killed process reports 137 (128 + SIGKILL) or, through wait, 265.
+  LAST_NOANSWER=0
+  case "$RC" in 137|265) NOANSWER=1; LAST_NOANSWER=1 ;; esac
+  g_end=$(/bin/date +%s 2>/dev/null)
+  case "$g_start$g_end" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  g_took=$((g_end - g_start))
+  [ "$g_took" -le "$SLOWEST" ] || SLOWEST=$g_took
+}
+GUARD_FIX='Reinstall the security-engineering plugin. If this still fails, do not use /security until it is fixed.'
+PROBES=0
+WRONG=0
+# probe <status> <what the guard did right> <what it should do>: status 0
+# means the guard decided right. --verbose lists each wrong decision; the
+# short output counts them after the last probe.
+probe() {
+  PROBES=$((PROBES + 1))
+  # A call the guard never answered is not a wrong decision: it never made
+  # one. Counting it as wrong would tell the engineer the guard decides wrongly
+  # when the truth is that it answers too late, which check 6a reports.
+  if [ "$LAST_NOANSWER" = 1 ]; then
+    FAILED=1
+    [ "$VERBOSE" = 0 ] || printf 'FAIL  The guard did not answer in time, so it did not %s.\n' "$3"
+    return
+  fi
+  if [ "$1" = 0 ]; then pass "$2"; return; fi
+  FAILED=1
+  WRONG=$((WRONG + 1))
+  [ "$VERBOSE" = 0 ] || printf 'FAIL  The guard did not %s. Fix: %s\n' "$3" "$GUARD_FIX"
+}
+
+run_guard "$(call "$REVIEWER" Edit '{"file_path":"/tmp/security-setup-check","old_string":"a","new_string":"b"}')"
+[ "$RC" = 2 ]
+probe $? "the guard blocks Edit in the helper" "block Edit in the helper"
+
+run_guard "$(call "$REVIEWER" Bash '{"command":"echo canary"}')"
+[ "$RC" = 2 ]
+probe $? "the guard blocks \"echo canary\" in the helper" "block \"echo canary\" in the helper"
+
+run_guard "$(call "$REVIEWER" Bash "{\"command\":$(json_text "/bin/bash $ROOT/scripts/new-run setup-check")}")"
+case "$RC:$OUT" in 0:*'"permissionDecision":"allow"'*) true ;; *) false ;; esac
+probe $? "the guard lets the helper run new-run" "let the helper run new-run (a plugin folder path with a space causes this)"
+
+# The helper must name every script in one form, "/bin/bash <plugin
+# folder>/scripts/<name>". The old form, the script path on its own, needed an
+# execute bit that a copied or unpacked plugin may have lost, so it is blocked
+# now. These two samples check that the one accepted form is the only one, and
+# that nothing can be slipped between /bin/bash and the script path.
+run_guard "$(call "$REVIEWER" Bash "{\"command\":$(json_text "$ROOT/scripts/new-run setup-check")}")"
+[ "$RC" = 2 ]
+probe $? "the guard blocks a script named without /bin/bash" "block a helper script named on its own, without /bin/bash in front"
+
+run_guard "$(call "$REVIEWER" Bash "{\"command\":$(json_text "/bin/bash -c $ROOT/scripts/new-run")}")"
+[ "$RC" = 2 ]
+probe $? "the guard blocks a bash option before the script" "block a bash option between /bin/bash and the script path"
+
+# The helper proves the guard is on by running guard-probe: the guard writes
+# the marker for this session and allows the call, and guard-probe reads the
+# marker back. Both halves are checked here, with the sample call's own
+# session ID, so a helper never has to read an error message to tell.
+if [ "$SEC_OK" = 1 ]; then
+  run_guard "$(call "$REVIEWER" Bash "{\"command\":$(json_text "/bin/bash $ROOT/scripts/guard-probe")}")"
+  case "$RC:$OUT" in
+    0:*'"permissionDecision":"allow"'*)
+      [ "$(CLAUDE_CODE_SESSION_ID=setup-check /bin/bash "$ROOT/scripts/guard-probe" 2>/dev/null)" = "guard: live" ] ;;
+    *) false ;;
+  esac
+  probe $? "the guard proves it is on to the helper (guard-probe)" "prove to the helper that it is on: the sample guard-probe call must be allowed and must then print \"guard: live\""
+else
+  also_fail "The guard cannot prove it is on, because it has nowhere to write its marker." Fix "Fix $(clean "$SEC") as above."
+fi
+
+run_guard "$(call "$REVIEWER" Read "{\"file_path\":$(json_text "/nonexistent/setup-check-probe.txt")}")"
+[ "$RC" = 0 ] && [ -z "$OUT" ]
+probe $? "the guard leaves Read in the helper to normal permissions" "leave Read in the helper to normal permissions"
+
+run_guard "$(call "$REVIEWER" WebFetch '{"url":"https://example.com/","prompt":"setup check"}')"
+case "$RC:$OUT" in 0:*'"permissionDecision":"ask"'*) true ;; *) false ;; esac
+probe $? "the guard asks the engineer before a web fetch in the helper" "ask you before a web fetch in the helper"
+
+run_guard "$(call '' Edit '{"file_path":"/tmp/security-setup-check","old_string":"a","new_string":"b"}')"
+[ "$RC" = 0 ] && [ -z "$OUT" ]
+probe $? "the guard leaves Edit outside the helper alone" "leave Edit outside the helper alone"
+
+# Without jq or a runnable guard the probes fail for a reason already shown.
+if [ "$WRONG" != 0 ] && [ "$VERBOSE" = 0 ] && [ -n "$JQ" ] && [ "$GUARD_OK" = 1 ]; then
+  printf 'Problem: %s\nFix: %s\n' "The /security guard made the wrong decision on $WRONG of $PROBES test actions, so it cannot protect you yet." \
+    "Reinstall the security-engineering plugin. If this still fails, run /security setup --verbose to see which tests failed."
+fi
+
+# 6a. The guard must decide fast enough for its own hook.
+# Claude Code stops the guard after the number of seconds in hooks/hooks.json
+# and, because that hook sets onFailure "block", a guard that is stopped
+# blocks the call it was deciding. A guard that is merely slow therefore
+# blocks the helper's own first command, the review reads nothing, and the
+# engineer is told to fix a guard that every decision test above called
+# correct. A call that answers is held to half the hook's time, because the
+# real call also carries Claude Code's own work and this machine may be busier
+# during a review than it is now. A healthy guard decides in well under a
+# second. A call that never answered was killed at the hook's own limit, which
+# is the same thing the hook would have done, and counts as a failure outright.
+if [ -z "$JQ" ] || [ "$GUARD_OK" = 0 ]; then
+  skip "the guard's speed: it could not be timed, for a reason already shown"
+elif [ -z "$HOOK_TIMEOUT" ]; then
+  fail "Cannot read how long Claude Code gives the guard from $(clean "$HOOKS"), so there is no way to tell whether the guard answers in time." Fix "Reinstall the security-engineering plugin."
+elif [ "$SLOWEST" -lt 0 ]; then
+  fail "The guard's speed could not be measured on this machine, so there is no way to tell whether it answers before Claude Code stops it." Fix "Reinstall the security-engineering plugin, then run /security setup again."
+elif [ "$NOANSWER" = 1 ]; then
+  fail "The /security guard did not answer on at least one test action within the time Claude Code gives it ($HOOK_TIMEOUT seconds), so it had to be stopped. During a review that would block the helper's own first command, so nothing would be read and no review would be written." \
+    Fix "Run /security setup again. If it fails again, reinstall the security-engineering plugin; if that does not help either, send the output of /security setup --verbose to whoever maintains the plugin."
+else
+  LIMIT=$((HOOK_TIMEOUT / 2))
+  [ "$LIMIT" -ge 1 ] || LIMIT=1
+  if [ "$SLOWEST" -lt "$LIMIT" ]; then
+    pass "the guard decides a tool call well inside the $HOOK_TIMEOUT seconds Claude Code gives it"
+  else
+    fail "The /security guard took about $SLOWEST seconds to decide one test action, and Claude Code stops it after $HOOK_TIMEOUT seconds. During a review that would block the helper's own first command, so nothing would be read and no review would be written." \
+      Fix "Run /security setup again. If it fails again, reinstall the security-engineering plugin; if that does not help either, send the output of /security setup --verbose to whoever maintains the plugin."
+  fi
+fi
+
+# 7. The setup record that new-run reads: saved when every check passed,
+# removed otherwise. Nothing is written through a symbolic link: rm drops a
+# planted link itself, and set -C makes the write fail if anything is back
+# in its place.
+if [ "$FAILED" = 1 ]; then
+  if [ "$SEC_OK" = 1 ]; then
+    /bin/rm -f -- "$MARKER" 2>/dev/null
+  fi
+elif ! {
+  /bin/rm -f -- "$MARKER" 2>/dev/null
+  (set -C; printf 'version=%s\n' "$VERSION" > "$MARKER") 2>/dev/null &&
+    /bin/chmod 600 "$MARKER"
+}; then
+  fail "Cannot save $(clean "$MARKER")." Fix "Remove $(clean "$MARKER") if it is a folder, and check that you can write to $(clean "$SEC")."
+else
+  pass "saved $(clean "$MARKER") (version=$VERSION)"
+fi
+
+[ "$FAILED" = 0 ] && [ "$VERBOSE" = 0 ] && printf 'Setup OK. /security is ready.\n'
+exit "$FAILED"

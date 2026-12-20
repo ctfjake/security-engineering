@@ -1,0 +1,1305 @@
+#!/bin/bash
+# finalize: check a /security draft report, remove secrets, and save it.
+#
+# Usage: finalize <run-id>
+#        finalize -h
+#
+# Reads ~/.security/staging/<run-id>/draft.md and meta (repo_root=,
+# repo_name=), and answers.md and request.md when present. It counts the
+# reviewers' drafts there (draft-<lens>.md, not empty) for the Found by:
+# check. From plan.md it reads only the Scope: field of the last Run: line:
+# "Scope: whole-codebase" titles and foots the report as a review of the
+# whole codebase, and anything else as a review of a change. The title reads
+# "<label>: <topic>", and "<label>: <repo>" when the topic only repeats words
+# the label already holds (topic "whole-codebase" under "Whole-codebase
+# review"); the footer message then leaves the topic out too.
+# Removes terminal control characters, Unicode direction overrides and
+# secrets (each lib/secret-patterns.txt pattern, and any PRIVATE KEY block)
+# from the draft, then runs every check on what is left. For a change review
+# it also runs change-scope and closer-look from repo_root, with --base when
+# the draft's front matter names a base.
+#
+# Every finding must be proven, and finalize checks each proof itself:
+#   Proof:          its quote must be in the lines Where: cites (give or take
+#                   2 lines, or under a cited heading), in answers.md
+#                   ("your answer to question N") or in request.md ("your
+#                   request"), after the same cleaning and secret removal.
+#   Searched:       each search runs again with search -i from repo_root (or
+#                   on request.md) and must still find nothing. A title that
+#                   says a control is missing needs this line, unless Proof:
+#                   quotes the engineer's answer.
+#   Other branches: git-read lists the commits on local branches that the
+#                   checked-out branch lacks; a finding citing a file they
+#                   change must carry exactly the line finalize prints.
+#   Found by:       optional, "N of M reviewers" with 2 <= N <= M, where M
+#                   is the number of reviewer drafts in the staging folder.
+# Findings and Checked and cleared may not guess (may, might, likely...).
+# The first line under Assumptions must quote every round of answers.md, or
+# say "none" when there is no answers.md.
+#
+# PASS: adds the footer, builds report.html with md2html, saves report.md and
+# report.html to ~/.security/runs/<repo>/<YYYY-MM-DD>-<topic>/ (adding -2,
+# -3... when that folder exists), copies poc.sh and fix.patch when present,
+# removes the staging folder, and prints PASS and the terminal summary.
+# FAIL: prints FAIL and one line per problem, each saying what to fix. Nothing
+# is saved and the staging folder is left as it was.
+#
+# Writes only inside ~/.security/runs/, and removes only the staging folder.
+# Refuses symbolic links for the staging and runs folders. Finds
+# change-scope, closer-look, git-read, search, md2html and
+# lib/secret-patterns.txt relative to its own folder, so tests run a copy in a
+# temporary plugin folder with stubs.
+#
+# Exit codes: 0 PASS, 1 FAIL (fix the draft), 2 usage error or refusal
+# (nothing saved; not a problem in the draft).
+
+set -u
+LC_ALL=C
+export LC_ALL
+umask 077
+TAB=$(printf '\t')
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+# Drop terminal control characters (keeping tab and newline), C1 controls
+# and Unicode direction marks and overrides.
+clean() {
+  tr -d '\000-\010\013-\037\177' |
+    awk '{ gsub(/\342\200[\252-\256]|\342\201[\246-\251]|\342\200[\216\217]|\302[\200-\237]|\330\234/, ""); print }'
+}
+
+refuse() {
+  printf 'FAIL\nrefused: %s Nothing was saved. This is not a problem in the draft: stop and show this message to the engineer.\n' "$1" | clean
+  exit 2
+}
+
+# ---- Shared awk: loading lib/secret-patterns.txt (name<TAB>extended-regex).
+read -r -d '' PATTERN_LIB <<'AWK'
+function die(msg) { print "lib/secret-patterns.txt " msg > "/dev/stderr"; DIED = 1; exit 3 }
+function load_pattern(line,   t, name, re) {
+  if (line ~ /^#/ || line ~ /^[ \t]*$/) return
+  t = index(line, "\t")
+  if (t < 2) die("line " FNR " is not name<TAB>regex.")
+  name = substr(line, 1, t - 1); re = substr(line, t + 1)
+  if (re == "") die("line " FNR " has no regex.")
+  if (re ~ /\\[dDwWsSbB]|\(\?/) die("line " FNR " uses \\d, \\w, \\s, \\b or (?, which awk does not support.")
+  if ("" ~ re) die("line " FNR " matches empty text.")
+  gsub(/[&\\]/, "", name)
+  NP++; PNAME[NP] = name; PRE[NP] = re
+}
+AWK
+
+# ---- Redact the cleaned draft. Writes "<count><TAB><unclosed key line>" to FIN_REDACT_INFO.
+read -r -d '' REDACT_MAIN <<'AWK'
+FILENAME == ARGV[1] { load_pattern($0); next }
+{
+  if (NP == 0) die("has no patterns.")
+  line = $0
+  if (inkey) { if (line ~ /-----END [A-Z0-9 ]*PRIVATE KEY-----/) inkey = 0; next }
+  if (line ~ /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/) {
+    print "[REDACTED: private key]"; count++
+    if (line !~ /-----END [A-Z0-9 ]*PRIVATE KEY-----/) { inkey = 1; keyline = FNR }
+    next
+  }
+  for (k = 1; k <= NP; k++) count += gsub(PRE[k], "[REDACTED: " PNAME[k] "]", line)
+  print line
+}
+END {
+  if (DIED) exit 3
+  print (count + 0) "\t" (inkey ? keyline : 0) > ENVIRON["FIN_REDACT_INFO"]
+}
+AWK
+
+# ---- Scan poc.sh or fix.patch, which are saved exactly as written.
+read -r -d '' SCAN_MAIN <<'AWK'
+FILENAME == ARGV[1] { load_pattern($0); next }
+{
+  f = ENVIRON["FIN_FILE"]
+  for (k = 1; k <= NP; k++) if ($0 ~ PRE[k]) {
+    print "secrets: " f " line " FNR " matches the \"" PNAME[k] "\" secret pattern; use a dummy value that matches no secret pattern (" f " is saved exactly as written)."
+    next
+  }
+  if ($0 ~ /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/) { print "secrets: " f " line " FNR " holds a private key; use a dummy value."; next }
+  if ($0 ~ /[\001-\010\013-\037\177]|\342\200[\252-\256]|\342\201[\246-\251]|\302[\200-\237]/) print "files: " f " line " FNR " has a control or direction-override character; remove it."
+}
+END { if (DIED) exit 3 }
+AWK
+
+# ---- Proofs: is each quote where the finding says? Reads the rows that
+# check_proofs wrote (see there) and prints a FAIL line for each quote not
+# found. A cited line or section is cleaned and its spacing squashed as the
+# draft was. The quote may match it with its secrets removed, as the draft
+# had them removed (a quote of a secret), or as written (a quote of the code
+# beside a secret, which a secret pattern can swallow too). Only the quote and
+# the path are ever printed, never a line of the file.
+read -r -d '' PROOF_MAIN <<'AWK'
+function cleaned(s) {
+  gsub(/[\001-\010\013-\037\177]/, "", s)
+  gsub(/\342\200[\252-\256]|\342\201[\246-\251]|\342\200[\216\217]|\302[\200-\237]|\330\234/, "", s)
+  return s
+}
+function squashed(s) { gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+# Adds one line to RED (secrets removed) and RAW (as written).
+function add(line,   k) {
+  line = cleaned(line); if (squashed(line) == "") return
+  RAW = RAW " " squashed(line)
+  for (k = 1; k <= NP; k++) gsub(PRE[k], "[REDACTED: " PNAME[k] "]", line)
+  RED = RED " " squashed(line)
+}
+# Lines a-2 to z+2 of file. 0 when the file is unreadable or shorter than z
+# lines (the where: check reports those).
+function lines_of(file, a, z,   line, n) {
+  n = 0; RED = RAW = ""
+  while ((getline line < file) > 0) {
+    if (++n > z + 2) break
+    if (n >= a - 2) add(line)
+  }
+  close(file)
+  return n >= z
+}
+# The text under heading h of file, up to the next heading of the same or a
+# higher level. 0 when there is no such heading.
+function section_of(file, h,   line, lv, m, inside, found, x) {
+  h = tolower(h); inside = 0; found = 0; RED = RAW = ""
+  while ((getline line < file) > 0) {
+    if (line ~ /^#+[ \t]/) {
+      match(line, /^#+/); m = RLENGTH
+      if (inside && m <= lv) break
+      x = line; sub(/^#+[ \t]+/, "", x); sub(/[ \t#]+$/, "", x)
+      if (!inside && tolower(x) == h) { inside = 1; found = 1; lv = m; continue }
+    }
+    if (inside) add(line)
+  }
+  close(file)
+  return found
+}
+# All of file. For answers.md, without its "Round <n>:" labels, and with a
+# line that starts "n.", "n)" or "Qn:" marked "n:", as answers number them.
+function whole(file, rounds,   line, x) {
+  RED = RAW = ""
+  while ((getline line < file) > 0) {
+    if (rounds) {
+      sub(/^Round [0-9]+:[ \t]*/, "", line)
+      if (match(line, /^[ \t]*[Qq]?[1-9][0-9]?[.):][ \t]/)) {
+        x = substr(line, 1, RLENGTH); gsub(/[^0-9]/, "", x)
+        line = x ": " substr(line, RLENGTH + 1)
+      }
+    }
+    add(line)
+  }
+  close(file)
+}
+# The words after each "n:" in t, up to the next such number; "\001" when t
+# marks no answer n.
+function answer_to(t, n,   w, nw, k, cur, out) {
+  nw = split(t, w, " "); cur = 0; out = "\001"
+  for (k = 1; k <= nw; k++) {
+    if (w[k] ~ /^[1-9][0-9]?:$/) { cur = (w[k] + 0 == n); if (cur) out = (out == "\001" ? "" : out " \002"); continue }
+    if (cur) out = out " " w[k]
+  }
+  return out == "\001" ? out : out " "
+}
+FILENAME == ARGV[1] { load_pattern($0); next }
+{
+  split($0, f, "\t"); label = f[1]; kind = f[2]; q = f[6]
+  if (!(label in Q)) { NL++; L[NL] = label; Q[label] = q; K[label] = kind; NUM[label] = f[4] }
+  if (label in OK) next
+  if (kind == "answers" || kind == "request") {
+    file = ENVIRON[kind == "answers" ? "FIN_ANSWERS" : "FIN_REQUEST"]
+    if (file == "") { NOFILE[label] = 1; next }
+    whole(file, kind == "answers")
+    if (kind == "answers") {
+      part = answer_to(RED, f[4] + 0)
+      if (part != "\001") { if (index(part, q) || index(answer_to(RAW, f[4] + 0), q)) OK[label] = 1; else NOTIN[label] = 1; next }
+      if (length(q) < 8) { SHORT[label] = 1; next }
+    }
+  } else {
+    if (ENVIRON["FIN_ROOT"] == "") next
+    file = ENVIRON["FIN_ROOT"] "/" f[3]
+    if (!(kind == "line" ? lines_of(file, f[4] + 0, f[5] + 0) : section_of(file, f[4]))) next
+    TRIED[label] = TRIED[label] (TRIED[label] == "" ? "" : " or ") (kind == "line" ? "within 2 lines of " f[3] ":" (f[4] == f[5] ? f[4] : f[4] "-" f[5]) : "under the heading \"" f[4] "\" in " f[3])
+  }
+  if (index(RED " ", q) || index(RAW " ", q)) OK[label] = 1
+}
+END {
+  if (DIED) exit 3
+  for (k = 1; k <= NL; k++) {
+    label = L[k]; q = Q[label]; n = NUM[label]
+    if (label in OK) continue
+    src = K[label] == "answers" ? "answers.md" : "request.md"
+    if (label in NOFILE) print "proof: " label " quotes " (K[label] == "answers" ? "an answer" : "your request") ", but this run has no " src " to check it in; cite the code instead, or move the claim to ## Assumptions."
+    else if (label in NOTIN) print "proof: " label " quotes \"" q "\" as your answer to question " n ", but the answer after \"" n ":\" in answers.md does not hold those words; copy them exactly from that answer, or cite the code instead."
+    else if (label in SHORT) print "proof: " label " quotes \"" q "\" as your answer to question " n ", but answers.md marks no answer with \"" n ":\", so the quote must be at least 8 characters to pin it; quote more of the answer, or cite the code instead."
+    else if (K[label] == "answers" || K[label] == "request") print "proof: " label " quotes \"" q "\", but " src " does not hold those words; copy them exactly as " src " has them, or cite the code instead."
+    else if (TRIED[label] != "") print "proof: " label " quotes `" q "`, but that text is not " TRIED[label] "; copy the words exactly from the cited lines (spacing may differ), or fix Where: to the lines that hold them."
+  }
+}
+AWK
+
+# ---- Other branches: what git shows against what each finding says.
+# Reads git-read's "log --branches --name-only --format=%h%x09%S ^HEAD"
+# output (a "<commit><TAB><branch>" line, then the files it changes), then
+# check's rows (label<TAB>path<TAB><file>, label<TAB>stated<TAB><line>).
+# For each finding, the line it must carry: one entry per branch and cited
+# file, with the newest such commit, at most 5 entries.
+read -r -d '' BRANCH_MAIN <<'AWK'
+FILENAME == ARGV[1] {
+  if (index($0, "\t")) { split($0, c, "\t"); HASH = c[1]; REF = c[2]; next }
+  if ($0 == "" || HASH == "" || (($0, REF) in SEEN)) next
+  SEEN[$0, REF] = 1; N[$0]++; B[$0, N[$0]] = REF; H[$0, N[$0]] = HASH
+  next
+}
+{
+  split($0, r, "\t")
+  if (!(r[1] in ROW)) { ROW[r[1]] = 1; NL++; L[NL] = r[1] }
+  if (r[2] == "path") { NP[r[1]]++; P[r[1], NP[r[1]]] = r[3] }
+  else STATED[r[1]] = r[3]
+}
+END {
+  base = ENVIRON["FIN_BASE_REF"]
+  for (k = 1; k <= NL; k++) {
+    label = L[k]; e = 0; want = ""
+    for (j = 1; j <= NP[label]; j++) {
+      p = P[label, j]
+      for (m = 1; m <= N[p]; m++) if (++e <= 5) want = want (want == "" ? "" : "; ") B[p, m] " changes " p " (commit " H[p, m] ", not merged into " base ")"
+    }
+    if (e > 5) want = want "; and " (e - 5) " more"
+    have = STATED[label]; sub(/\.$/, "", have)
+    if (want == have) continue
+    if (want == "") print "branches: " label " has an \"Other branches:\" line, but " (ENVIRON["FIN_HISTORY"] == "1" ? "no other local branch has a commit, missing from " base ", that changes a file its Where: line cites" : "this run has no git history to check it against") "; remove the line."
+    else if (have == "") print "branches: another local branch changes a file that " label " cites. Add this line to " label ": \"Other branches: " want ".\" Then read each commit with git-read show <commit> and say in " label " what it changes."
+    else print "branches: " label " says \"Other branches: " have ".\", but git shows \"Other branches: " want ".\"; write the line git shows."
+  }
+}
+AWK
+
+# ---- The record, the tables, the checks and the report, in one program.
+# FIN_PHASE=facts prints mode=, topic=, base=; check prints FAIL lines and
+# writes citations to FIN_CITES; render writes report.md and prints the summary.
+read -r -d '' CORE <<'AWK'
+function tables(   t, k) {
+  # mode -> label and verdict family
+  MODE_LABEL["review"] = "Change review"; MODE_FAMILY["review"] = "review"
+  MODE_LABEL["design"] = "Design review"; MODE_FAMILY["design"] = "review"
+  MODE_LABEL["threat-model"] = "Threat model"; MODE_FAMILY["threat-model"] = "review"
+  MODE_LABEL["triage"] = "Finding triage"; MODE_FAMILY["triage"] = "triage"
+  MODE_LABEL["brief"] = "Security brief"; MODE_FAMILY["brief"] = "brief"
+  MODES = "review, design, threat-model, brief or triage"
+
+  # Impact x Likelihood -> label (spec section 6)
+  LABEL[1] = "Low"; LABEL[2] = "Low"; LABEL[3] = "Medium"; LABEL[4] = "Medium"; LABEL[6] = "High"; LABEL[9] = "Critical"
+  RANK["none"] = 0; RANK["Low"] = 1; RANK["Medium"] = 2; RANK["High"] = 3; RANK["Critical"] = 4
+
+  # review family: highest rating -> allowed verdicts. NEEDS MORE INFO also
+  # needs "- Missing:" lines; a TOO-BIG change removes NO BLOCKERS.
+  ALLOWED["none"] = "NO BLOCKERS|NEEDS MORE INFO"
+  ALLOWED["Low"] = "NO BLOCKERS|NEEDS MORE INFO"
+  ALLOWED["Medium"] = "CONDITIONS|NEEDS MORE INFO"
+  ALLOWED["High"] = "CHANGES NEEDED"
+  ALLOWED["Critical"] = "CHANGES NEEDED"
+  REVIEW_VERDICTS = "|NO BLOCKERS|CONDITIONS|CHANGES NEEDED|NEEDS MORE INFO|"
+
+  # triage verdict -> rules (spec section 8)
+  TRIAGE["CONFIRMED"] = "has-findings"
+  TRIAGE["FALSE POSITIVE"] = "no-findings control-cited"
+  TRIAGE["NOT REACHABLE"] = "no-findings cleared-not-empty"
+  TRIAGE["FIXED SINCE"] = "no-findings"
+  TRIAGE["NEEDS MORE INFO"] = "has-missing"
+
+  # verdict -> tone of the page banner
+  TONE["CHANGES NEEDED"] = "high"; TONE["CONDITIONS"] = "med"; TONE["NEEDS MORE INFO"] = "med"; TONE["NO BLOCKERS"] = "low"
+  TONE["CONFIRMED"] = "high"; TONE["FALSE POSITIVE"] = "low"; TONE["NOT REACHABLE"] = "low"; TONE["FIXED SINCE"] = "low"
+  TONE["none"] = "none"
+
+  NREQ = split("At a glance|What you need to do|Findings|Checked and cleared|Assumptions|Sources read", REQ, "|")
+  # Finding fields: every finding needs the required ones, once each; the
+  # optional ones at most once; "You do:" once per step, as many as needed.
+  NFIELD = split("Rating|Reason|Found by|Where|Proof|Searched|Other branches|Why it matters|Fix|You do|Done when", FIELD, "|")
+  split("Rating|Reason|Where|Proof|Why it matters|Fix|Done when", t, "|"); for (k in t) REQUIRED[t[k]] = 1
+  REPEATS["You do"] = 1
+  FM_KEYS = "|mode|topic|verdict|injection|base|"
+
+  # Words that guess instead of stating a checked fact, and words in a title
+  # that say a control is missing (such a finding needs "Searched:").
+  HEDGES = "may might maybe perhaps possibly potentially probably likely unlikely presumably apparently seem seems seemingly unclear|appears to|not sure|i think|i believe"
+  ABSENT = "no not missing without lack lacks lacking never absent unbounded unlimited unchecked unvalidated unauthenticated unrestricted unverified unsigned unencrypted unprotected"
+  # A Searched: term uses only what the guard lets the helper pass to search,
+  # so it names a search the helper can run. A path may also hold [ ] ( ), as
+  # Next.js folders do: finalize passes it without a shell.
+  GUARD_ARG = "^[A-Za-z0-9 ._/:=@%+,^-]+$"
+  PATH_ARG = "^[]A-Za-z0-9._/:=@%+,^()[-]+$"
+  SEARCH_FORM = "write it as: Searched: `maxLength`, `.max` in `src/app/api` → no match (more searches after \"; \"); terms may use only letters, digits, spaces and . _ / : = @ % + , ^ -, no word may start with -, and the path may also hold [ ] ( )"
+  PROOF_FORM = "Proof: `<a fragment of the cited lines, at least 8 characters, with no backtick>`, or for what only the engineer knows, Proof: your answer to question 2: \"<their words>\", or for text they pasted, Proof: your request: \"<the words>\""
+
+  # A cited path, and the path:line and path#Heading citations built on it.
+  # After its first character a path may hold [id], [...slug], [[...slug]]
+  # and (group) parts followed by / or ., as in src/app/api/projects/[id]/route.ts
+  # or pages/[id].tsx, but not users[0]:42.
+  CITE_PATH = "[A-Za-z0-9._/@+-]+((\\[\\[?[A-Za-z0-9._@+-]+\\]\\]?|\\([A-Za-z0-9._@+-]+\\))[./][A-Za-z0-9._/@+-]*)*"
+  CITE_LINE = CITE_PATH ":[0-9]+(-[0-9]+)?"
+  CITE_HEAD = CITE_PATH "#[^ \t`;(,][^`;(,]*"
+}
+
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function blank(s) { return s ~ /^[ \t]*$/ }
+function squash(s) { gsub(/[ \t\n]+/, "", s); return s }
+function norm(s) { gsub(/[ \t\n]+/, " ", s); return trim(s) }
+function fail(tag, msg) { print tag ": " msg }
+function slug(s) { gsub(/[^A-Za-z0-9._-]+/, "-", s); sub(/^[.-]+/, "", s); return substr(s, 1, 40) }
+# 1 when the topic only repeats words the label already says, such as the
+# topic "whole-codebase" under the label "Whole-codebase review". Naming it
+# after the label would read "Whole-codebase review: whole-codebase", so the
+# title names the repo instead and the footer drops the topic in brackets.
+function topic_repeats_label(label, topic,   nw, w, nl, lw, i, j, seen) {
+  if (topic == "") return 1
+  nl = split(tolower(label), lw, /[^a-z0-9]+/)
+  nw = split(tolower(topic), w, /[^a-z0-9]+/)
+  for (i = 1; i <= nw; i++) {
+    if (w[i] == "") continue
+    seen = 0
+    for (j = 1; j <= nl; j++) if (lw[j] == w[i]) seen = 1
+    if (!seen) return 0
+  }
+  return 1
+}
+function valid_base(s) { return length(s) <= 100 && s ~ /^[A-Za-z0-9][A-Za-z0-9._\/-]*$/ && ("/" s "/") !~ /\/\.\.?\// }
+function vkey(v) { return v ~ /^FIXED SINCE / ? "FIXED SINCE" : v }
+
+# ---------- parse: the draft lines (RAW) -> the record ----------
+function parse(   i, line, k, sec, code, comment) {
+  i = 1
+  if (NRAW >= 1 && RAW[1] == "---") {
+    FM_OPEN = 1
+    for (i = 2; i <= NRAW; i++) {
+      line = RAW[i]
+      if (line == "---") { FM_CLOSED = 1; break }
+      if (blank(line)) continue
+      if (match(line, /^[A-Za-z_-]+:/)) {
+        k = substr(line, 1, RLENGTH - 1)
+        FM_N[k]++; FM[k] = trim(substr(line, RLENGTH + 1))
+        if (index(FM_KEYS, "|" k "|") == 0) FM_UNKNOWN = FM_UNKNOWN " " k
+      } else if (!FM_JUNK) FM_JUNK = i
+    }
+    i++
+  }
+  for (; i <= NRAW; i++) {
+    line = RAW[i]
+    if (comment) { if (index(line, "-->")) comment = 0; continue }
+    if (!code && line ~ /^[ \t]*<!--/) {
+      if (line ~ /-->[ \t]*$/) continue
+      if (!index(line, "-->")) { comment = i; continue }
+    }
+    BODY[++NB] = line
+    if (code) { if (line ~ /^[ \t]*```/) code = 0; if (sec != "") SEC_TEXT[sec] = SEC_TEXT[sec] "\n" line; continue }
+    if (line ~ /^[ \t]*```/) { code = i; if (sec != "") { SEC_TEXT[sec] = SEC_TEXT[sec] "\n" line; SEC_LINES[sec]++ } ; continue }
+    if (line ~ /^## /) {
+      sec = trim(substr(line, 4)); NSEC++
+      SEC_N[sec]++; if (!(sec in SEC_FIRST)) SEC_FIRST[sec] = NSEC
+      continue
+    }
+    if (line == "---") { HR = HR " " i; continue }
+    if (line ~ /^# /) { H1 = H1 " " i; continue }
+    if (sec == "") { if (!blank(line) && !PRE_TEXT) PRE_TEXT = i; continue }
+    SEC_TEXT[sec] = SEC_TEXT[sec] "\n" line
+    if (!blank(line)) SEC_LINES[sec]++
+    if (sec == "Findings") finding_line(line, i)
+    else if (sec == "Checked and cleared") CLEARED = CLEARED " " line
+    else if (sec == "What you need to do") action_line(line, i)
+    else if (sec == "Assumptions") assumption_line(line)
+    else if (sec == "Sources read") source_line(line)
+  }
+  UNCLOSED_COMMENT = comment
+  UNCLOSED_CODE = code
+}
+
+function finding_line(line, n,   k, f, dot, v) {
+  if (line ~ /^### /) {
+    if (line ~ /^### F[0-9]+\. +[^ ]/) {
+      NFD++; dot = index(line, ".")
+      FD_NUM[NFD] = substr(line, 6, dot - 6) + 0
+      FD_TITLE[NFD] = trim(substr(line, dot + 1))
+    } else if (!BAD_FHEAD) BAD_FHEAD = n
+    return
+  }
+  if (NFD == 0) return
+  for (k = 1; k <= NFIELD; k++) {
+    f = FIELD[k]
+    if (index(line, f ":") == 1) {
+      v = trim(substr(line, length(f) + 2))
+      if (++FD_N[NFD, f] > 1 && (f in REPEATS)) FD[NFD, f] = FD[NFD, f] "\n" v
+      else FD[NFD, f] = v
+      if (v == "") FD_EMPTY[NFD, f] = 1
+      return
+    }
+  }
+  if (!blank(line)) FD_DESC[NFD] = FD_DESC[NFD] " " line
+}
+
+function action_line(line, n) {
+  if (blank(line)) return
+  if (match(line, /^[0-9]+\. /)) { NACT++; ACT_NUM[NACT] = substr(line, 1, RLENGTH - 2) + 0; ACT[NACT] = trim(substr(line, RLENGTH + 1)); return }
+  if (trim(line) == "None." && NACT == 0) return
+  if (!ACT_STRAY) ACT_STRAY = n
+}
+
+function assumption_line(line) {
+  if (blank(line)) return
+  if (AS_FIRST == "") AS_FIRST = line
+  if (line ~ /^[-*] Missing: *[^ ]/) AS_MISSING++
+}
+
+function source_line(line) {
+  if (line ~ /^[-*] Not read: *[^ ]/) { SRC_NOTREAD++; return }
+  if (line ~ /^[-*] /) { SRC_ITEMS++; if (SRC_NOTREAD) SRC_LATE++ }
+}
+
+# ---------- derived facts ----------
+function highest(   i, hi) {
+  hi = "none"
+  for (i = 1; i <= NFD; i++) if ((i in FD_LABEL) && RANK[FD_LABEL[i]] > RANK[hi]) hi = FD_LABEL[i]
+  return hi
+}
+
+# True when text names the path p as a whole path, not part of a longer one.
+function mentions(text, p,   s, pos, b, a, a2) {
+  s = text
+  while ((pos = index(s, p)) > 0) {
+    b = pos > 1 ? substr(s, pos - 1, 1) : ""
+    a = substr(s, pos + length(p), 1); a2 = substr(s, pos + length(p) + 1, 1)
+    if (b !~ /[A-Za-z0-9._\/-]/ && a !~ /[A-Za-z0-9_\/-]/ && !(a == "." && a2 ~ /[A-Za-z0-9_]/)) return 1
+    s = substr(s, pos + 1)
+  }
+  return 0
+}
+
+# Write each path:line and path#Heading citation in s to CITES; return the
+# count. The valid ones are also kept in CT_KIND, CT_PATH, CT_A, CT_Z (CT_N of them).
+function cite_tokens(label, s,   tok, b, p, path, lines, d, a, z, found) {
+  found = 0; CT_N = 0
+  while (match(s, CITE_HEAD)) {
+    b = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
+    tok = substr(s, RSTART, RLENGTH)
+    s = substr(s, 1, RSTART - 1) " " substr(s, RSTART + RLENGTH)
+    if (b == ":" || b == "/") continue
+    sub(/[ .,)]+$/, "", tok); gsub(/\t/, " ", tok)
+    p = index(tok, "#"); path = substr(tok, 1, p - 1)
+    if (!safe_path(label, tok, path)) continue
+    found++
+    CT_N++; CT_KIND[CT_N] = "heading"; CT_PATH[CT_N] = path; CT_A[CT_N] = trim(substr(tok, p + 1)); CT_Z[CT_N] = ""
+    print label "\theading\t" path "\t" CT_A[CT_N] "\t" > CITES
+  }
+  while (match(s, CITE_LINE)) {
+    b = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
+    tok = substr(s, RSTART, RLENGTH)
+    s = substr(s, RSTART + RLENGTH)
+    if (b == ":") continue
+    p = index(tok, ":"); path = substr(tok, 1, p - 1); lines = substr(tok, p + 1)
+    if (!safe_path(label, tok, path)) continue
+    d = index(lines, "-")
+    a = (d ? substr(lines, 1, d - 1) : lines) + 0; z = (d ? substr(lines, d + 1) : lines) + 0
+    found++
+    if (a < 1 || z < a) { fail("where", label " cites " tok "; lines start at 1 and a range must go up, such as " path ":12-18."); continue }
+    CT_N++; CT_KIND[CT_N] = "line"; CT_PATH[CT_N] = path; CT_A[CT_N] = a; CT_Z[CT_N] = z
+    print label "\tline\t" path "\t" a "\t" z > CITES
+  }
+  return found
+}
+
+function safe_path(label, tok, path) {
+  if (path ~ /^\//) { fail("where", label " cites " tok "; use a path relative to the repository root, or for a file outside the repository name it without a path:line or path#heading form, such as: design.md, section \"Auth\"."); return 0 }
+  if (("/" path "/") ~ /\/\.\.\//) { fail("where", label " cites " tok "; remove the .. and cite the path from the repository root."); return 0 }
+  return 1
+}
+
+function load_helpers(   line, n, t, f, area) {
+  if (SCOPE == "") return
+  n = 0
+  while ((getline line < SCOPE) > 0) {
+    n++
+    if (n == 1) { SCOPE_BASE = substr(line, 7); continue }
+    if (n == 2) { SCOPE_STATUS = line; continue }
+    sub(/[ \t]binary$/, "", line)
+    if (line != "") { NCH++; CH[NCH] = line }
+  }
+  close(SCOPE)
+  n = 0
+  while ((getline line < CLOSER) > 0) {
+    if (++n == 1) continue
+    t = index(line, "\t")
+    f = t ? substr(line, 1, t - 1) : line; area = t ? trim(substr(line, t + 1)) : "unknown area"
+    sub(/:[0-9]+$/, "", f)
+    if (f == "") continue
+    if (!(f in CL_AREAS)) { NCL++; CL[NCL] = f; CL_AREAS[f] = area }
+    else if (!((f, area) in CL_SEEN)) CL_AREAS[f] = CL_AREAS[f] ", " area
+    CL_SEEN[f, area] = 1
+  }
+  close(CLOSER)
+}
+
+# ---------- checks: each prints "<tag>: <what to fix>" lines ----------
+function check_front_matter(   req, n, k) {
+  if (!FM_OPEN) { fail("front-matter", "start the draft with a --- line, then mode:, topic:, verdict: and injection: lines, then a closing ---."); return }
+  if (!FM_CLOSED) { fail("front-matter", "close the front matter with a --- line after the injection: line."); return }
+  if (FM_JUNK) fail("front-matter", "line " FM_JUNK " is not a \"key: value\" line.")
+  if (FM_UNKNOWN != "") fail("front-matter", "remove the unknown field(s)" FM_UNKNOWN "; allowed: mode, topic, verdict, injection and, after --base, base.")
+  n = split("mode topic verdict injection", req, " ")
+  for (k = 1; k <= n; k++) {
+    if (!(req[k] in FM_N)) fail("front-matter", "add a \"" req[k] ":\" line.")
+    else if (FM_N[req[k]] > 1) fail("front-matter", "keep one \"" req[k] ":\" line, not " FM_N[req[k]] ".")
+    else if (FM[req[k]] == "") fail("front-matter", "fill in \"" req[k] ":\".")
+  }
+  if (FM["mode"] != "" && !(FM["mode"] in MODE_LABEL)) fail("front-matter", "mode must be " MODES ", not \"" FM["mode"] "\".")
+  if (FM["injection"] != "" && FM["injection"] != "yes" && FM["injection"] != "no") fail("front-matter", "injection must be yes or no.")
+  if (FM["topic"] != "" && slug(FM["topic"]) == "") fail("front-matter", "topic needs letters or digits, such as invoice-export.")
+  if (("base" in FM_N) && !valid_base(FM["base"])) fail("front-matter", "base must be the ref given with --base, such as origin/main.")
+}
+
+function check_sections(   k, name, prev, prevname) {
+  if (PRE_TEXT) fail("sections", "line " PRE_TEXT " is outside any section; move it under \"## At a glance\".")
+  if (H1 != "") fail("sections", "remove the \"# \" heading (line" H1 "); finalize adds the title.")
+  if (HR != "") fail("sections", "remove the \"---\" line (line" HR "); finalize adds the footer.")
+  if (UNCLOSED_COMMENT) fail("sections", "the \"<!--\" comment on line " UNCLOSED_COMMENT " is never closed with \"-->\".")
+  if (UNCLOSED_CODE) fail("sections", "the code block opened on line " UNCLOSED_CODE " is never closed; add a ``` line after its last line.")
+  prev = 0; prevname = ""
+  for (k = 1; k <= NREQ; k++) {
+    name = REQ[k]
+    if (!(name in SEC_N)) { fail("sections", "add the section \"## " name "\"" (prevname == "" ? " first" : " after \"## " prevname "\"") "."); continue }
+    if (SEC_N[name] > 1) fail("sections", "keep one \"## " name "\" section, not " SEC_N[name] ".")
+    if (SEC_FIRST[name] < prev) fail("sections", "move \"## " name "\" after \"## " prevname "\"; the order is At a glance, What you need to do, Findings, Checked and cleared, Assumptions, Sources read.")
+    else { prev = SEC_FIRST[name]; prevname = name }
+    if (!SEC_LINES[name]) fail("sections", "\"## " name "\" is empty; write None. if there is nothing to say.")
+  }
+}
+
+function check_findings(   i, k, f) {
+  if (BAD_FHEAD) fail("findings", "line " BAD_FHEAD ": a finding heading must read \"### F<n>. <title>\".")
+  for (i = 1; i <= NFD; i++) {
+    if (FD_NUM[i] != i) fail("findings", "finding " i " is numbered F" FD_NUM[i] "; number findings F1, F2, F3... in order.")
+    for (k = 1; k <= NFIELD; k++) {
+      f = FIELD[k]
+      if (!((i, f) in FD_N)) { if (f in REQUIRED) fail("findings", "F" i " has no \"" f ":\" line.") }
+      else if (FD_N[i, f] > 1 && !(f in REPEATS)) fail("findings", "F" i " has " FD_N[i, f] " \"" f ":\" lines; keep one.")
+      else if ((i, f) in FD_EMPTY) fail("findings", "F" i " has an empty \"" f ":\" line" (f in REQUIRED ? "." : "; fill it in or remove it."))
+    }
+  }
+}
+
+function check_ratings(   i, v, t, n, imp, lik, p) {
+  for (i = 1; i <= NFD; i++) {
+    if (!((i, "Rating") in FD_N) || FD[i, "Rating"] == "") continue
+    v = FD[i, "Rating"]; n = split(v, t, " ")
+    if (n != 8 || t[1] != "Impact" || t[3] != "×" || t[4] != "Likelihood" || t[6] != "=" || t[2] !~ /^[0-9]+$/ || t[5] !~ /^[0-9]+$/ || t[7] !~ /^[0-9]+$/ || t[8] !~ /^\([A-Za-z]+\)$/) {
+      fail("rating", "F" i " must read \"Rating: Impact N × Likelihood M = P (Label)\", such as \"Rating: Impact 3 × Likelihood 2 = 6 (High)\".")
+      continue
+    }
+    imp = t[2] + 0; lik = t[5] + 0
+    if (imp < 1 || imp > 3 || lik < 1 || lik > 3) { fail("rating", "F" i " Impact and Likelihood must each be 1, 2 or 3."); continue }
+    p = imp * lik; FD_LABEL[i] = LABEL[p]
+    if (t[7] + 0 != p || t[8] != "(" LABEL[p] ")") fail("rating", "F" i " says \"" v "\"; " imp " × " lik " = " p ", which is " LABEL[p] ", so write \"Rating: Impact " imp " × Likelihood " lik " = " p " (" LABEL[p] ")\".")
+  }
+}
+
+# Findings go highest rating first, so "fix finding 1" fixes the most important one.
+function check_order(   i, prev) {
+  prev = 0
+  for (i = 1; i <= NFD; i++) {
+    if (!(i in FD_LABEL)) continue
+    if (prev && RANK[FD_LABEL[i]] > RANK[FD_LABEL[prev]]) {
+      fail("findings", "F" i " is " FD_LABEL[i] " but comes after F" prev ", which is " FD_LABEL[prev] "; put findings highest rating first (Critical, High, Medium, Low) and number them F1, F2, F3... in that order.")
+      return
+    }
+    prev = i
+  }
+}
+
+function check_verdict(   fam, v, hi, allowed, shown) {
+  if (!(FM["mode"] in MODE_LABEL) || FM["verdict"] == "") return
+  fam = MODE_FAMILY[FM["mode"]]; v = FM["verdict"]
+  if (fam == "brief") { if (v != "none") fail("verdict", "a security brief has no verdict; write \"verdict: none\"."); return }
+  if (fam != "review") return
+  if (index(REVIEW_VERDICTS, "|" v "|") == 0) { fail("verdict", "verdict must be NO BLOCKERS, CONDITIONS, CHANGES NEEDED or NEEDS MORE INFO."); return }
+  hi = highest(); allowed = ALLOWED[hi]
+  if (SCOPE_STATUS == "TOO-BIG") sub(/^NO BLOCKERS\|/, "", allowed)
+  if (index("|" allowed "|", "|" v "|") == 0) {
+    shown = allowed; gsub(/\|/, " or ", shown)
+    fail("verdict", "the highest rating is " (hi == "none" ? "none (no findings)" : hi) (SCOPE_STATUS == "TOO-BIG" ? " and change-scope says the change is TOO-BIG" : "") ", so the verdict must be " shown (index(allowed, "NEEDS MORE INFO") ? " (NEEDS MORE INFO only with \"- Missing:\" lines under ## Assumptions)" : "") ", not " v ".")
+    return
+  }
+  if (v == "NEEDS MORE INFO" && !AS_MISSING) fail("verdict", "NEEDS MORE INFO needs \"- Missing: <fact>\" lines under ## Assumptions saying which facts are missing.")
+}
+
+function check_triage(   v, key, hash, r, n, k) {
+  if (FM["mode"] != "triage" || FM["verdict"] == "") return
+  v = FM["verdict"]; key = vkey(v)
+  if (key == "FIXED SINCE") {
+    hash = substr(v, 13)
+    if (hash !~ /^[0-9a-f]+$/ || length(hash) < 7 || length(hash) > 40) fail("triage", "write the fixing commit as a 7 to 40 character hash: \"verdict: FIXED SINCE <hash>\".")
+  }
+  if (!(key in TRIAGE)) { fail("triage", "a triage verdict must be CONFIRMED, FALSE POSITIVE, NOT REACHABLE, FIXED SINCE <commit> or NEEDS MORE INFO."); return }
+  n = split(TRIAGE[key], r, " ")
+  for (k = 1; k <= n; k++) {
+    if (r[k] == "has-findings" && NFD == 0) fail("triage", key " needs the confirmed finding under ## Findings, with its rating and the file and line of the root cause.")
+    if (r[k] == "no-findings" && NFD > 0) fail("triage", key " leaves nothing to fix; move the finding to ## Checked and cleared with the evidence.")
+    if (r[k] == "control-cited" && cite_tokens("Checked and cleared", SEC_TEXT["Checked and cleared"]) == 0) fail("triage", "FALSE POSITIVE needs the control that stops it cited as path:line under ## Checked and cleared.")
+    if (r[k] == "cleared-not-empty" && (squash(SEC_TEXT["Checked and cleared"]) == "None." || squash(SEC_TEXT["Checked and cleared"]) == "")) fail("triage", "NOT REACHABLE needs the search for imports and call sites under ## Checked and cleared.")
+    if (r[k] == "has-missing" && !AS_MISSING) fail("triage", "NEEDS MORE INFO needs \"- Missing: <fact>\" lines under ## Assumptions saying exactly what is missing.")
+  }
+}
+
+function check_actions(   i, p, hi) {
+  if (ACT_STRAY) fail("actions", "line " ACT_STRAY " under ## What you need to do is not an action; put each action on one line as \"N. <action>. Done when: <check>.\", or write None.")
+  for (i = 1; i <= NACT; i++) {
+    if (ACT_NUM[i] != i) fail("actions", "action " i " is numbered " ACT_NUM[i] "; number actions 1, 2, 3... in order.")
+    p = index(ACT[i], "Done when:")
+    if (p == 0 || trim(substr(ACT[i], p + 10)) == "") fail("actions", "action " i " needs \"Done when: <a test, setting or command that shows it is fixed>\" on the same line.")
+  }
+  hi = highest()
+  if (NACT == 0 && (RANK[hi] >= 2 || FM["verdict"] == "CHANGES NEEDED" || FM["verdict"] == "CONDITIONS")) fail("actions", "list at least one action under ## What you need to do for the Medium or higher findings.")
+}
+
+function check_assumptions(   f, line, nr, k, got, none, want, miss) {
+  if (!("Assumptions" in SEC_N)) return
+  if (AS_FIRST !~ /^[-*] Your answers: *[^ ]/) { fail("assumptions", "make the first line under ## Assumptions \"- Your answers: \" and each round of the engineer's answers, quoted exactly, or \"- Your answers: none, so every best guess was used.\""); return }
+  # The rounds in answers.md (cleaned and with secrets removed, like the
+  # draft): each "Round <n>:" line and the lines under it, joined by spaces.
+  f = ENVIRON["FIN_ANSWERS"]; nr = 0
+  if (f != "") {
+    while ((getline line < f) > 0) {
+      if (match(line, /^Round [0-9]+:[ \t]*/)) { nr++; ROUND[nr] = substr(line, RLENGTH + 1); continue }
+      if (nr && !blank(line)) ROUND[nr] = ROUND[nr] " " line
+    }
+    close(f)
+  }
+  got = norm(AS_FIRST)
+  none = (got ~ /^[-*] Your answers: none([ ,.]|$)/)
+  if (nr == 0) {
+    if (!none) fail("assumptions", "this run has no answers" (f == "" ? ".md" : " in answers.md") ", so make the first line under ## Assumptions \"- Your answers: none, so every best guess was used.\"")
+    return
+  }
+  want = "- Your answers:"; miss = 0
+  for (k = 1; k <= nr; k++) {
+    ROUND[k] = norm(ROUND[k])
+    want = want (k > 1 ? " then" : "") " \"" ROUND[k] "\""
+    if (ROUND[k] != "" && !index(got, ROUND[k])) miss = 1
+  }
+  if (none || miss) fail("assumptions", "answers.md holds " nr " round" (nr == 1 ? "" : "s") " of the engineer's answers, and the first line under ## Assumptions must quote each one exactly. Write it as: " want)
+}
+
+# Found by: how many reviewers found a finding on their own. Only for 2 or
+# more, out of the reviewer drafts that the staging folder holds.
+function check_found_by(   i, v, t, n, k, m, d) {
+  d = ENVIRON["FIN_DRAFTS"] + 0
+  for (i = 1; i <= NFD; i++) {
+    if (FD[i, "Found by"] == "") continue
+    v = FD[i, "Found by"]; sub(/\.$/, "", v)
+    n = split(v, t, " ")
+    if (n != 4 || t[1] !~ /^[0-9]+$/ || t[2] != "of" || t[3] !~ /^[0-9]+$/ || t[4] != "reviewers") {
+      fail("found-by", "F" i " must read \"Found by: N of M reviewers\", such as \"Found by: 2 of 3 reviewers\".")
+      continue
+    }
+    k = t[1] + 0; m = t[3] + 0
+    if (k < 2) fail("found-by", "F" i " says found by " k " of " m " reviewers; write a Found by: line only when 2 or more reviewers found it, and remove this one.")
+    else if (k > m) fail("found-by", "F" i " says " k " of " m " reviewers; the first number cannot be more than the second.")
+    else if (m != d) fail("found-by", "F" i " says " k " of " m " reviewers, but the staging folder holds " d " reviewer draft" (d == 1 ? "" : "s") " (draft-<lens>.md); M is the number of drafts you read" (d < 2 ? ", so remove the Found by: line" : "") ".")
+  }
+}
+
+function check_sources() {
+  if (!("Sources read" in SEC_N)) return
+  if (!SRC_ITEMS) fail("sources", "list each file, link and answer you relied on under ## Sources read, one \"- \" line each.")
+  if (!SRC_NOTREAD) fail("sources", "end ## Sources read with \"- Not read: <source>. <reason>. Paste it to include it.\" lines, or \"- Not read: none.\" if you read everything.")
+  else if (SRC_LATE) fail("sources", "move the \"- Not read:\" lines to the end of ## Sources read.")
+}
+
+# Checks each finding's Where: citations, and keeps the valid ones in WC_*
+# for the proof and branch checks.
+function check_where(   i, c) {
+  for (i = 1; i <= NFD; i++) {
+    WC_N[i] = 0
+    if (FD[i, "Where"] == "") continue
+    cite_tokens("F" i, FD[i, "Where"])
+    WC_N[i] = CT_N
+    for (c = 1; c <= CT_N; c++) { WC_KIND[i, c] = CT_KIND[c]; WC_PATH[i, c] = CT_PATH[c]; WC_A[i, c] = CT_A[c]; WC_Z[i, c] = CT_Z[c] }
+  }
+}
+
+# The first entry of list that text uses as a whole word, ignoring case, `code`
+# and "quotes"; or "". list is space-separated words, then |-separated phrases.
+function word_in(text, list,   t, g, ng, w, n, k) {
+  t = tolower(text); gsub(/`[^`]*`/, " ", t); gsub(/"[^"]*"/, " ", t)
+  gsub(/[^a-z0-9]+/, " ", t); t = " " t " "
+  ng = split(list, g, "|")
+  n = split(g[1], w, " ")
+  for (k = 1; k <= n; k++) if (index(t, " " w[k] " ")) return w[k]
+  for (k = 2; k <= ng; k++) if (index(t, " " g[k] " ")) return g[k]
+  return ""
+}
+
+# Proof: one exact quote. Each is written to PROOFS for the shell to look up:
+#   label<TAB>line|heading<TAB>path<TAB>first line or heading<TAB>last line<TAB>quote
+#   label<TAB>answers|request<TAB><TAB>question number (answers only)<TAB><TAB>quote
+function check_proofs(   i, v, q, c, src, min, num) {
+  for (i = 1; i <= NFD; i++) {
+    v = FD[i, "Proof"]
+    if (v == "") continue
+    if (v ~ /^`[^`]+`$/) {
+      PROOF_KIND[i] = "code"; q = norm(substr(v, 2, length(v) - 2))
+      if (length(q) < 8) { fail("proof", "F" i " quotes `" q "`, which is " length(q) " characters; quote at least 8 characters of the cited code, so the quote pins one place."); continue }
+      if (!WC_N[i]) { fail("proof", "F" i " quotes code, but its Where: line cites no path:line or path#Heading to find it in; cite the lines that hold it, or use another form: " PROOF_FORM "."); continue }
+      for (c = 1; c <= WC_N[i]; c++) print "F" i "\t" WC_KIND[i, c] "\t" WC_PATH[i, c] "\t" WC_A[i, c] "\t" WC_Z[i, c] "\t" q > PROOFS
+      continue
+    }
+    src = ""
+    if (match(v, /^your answer to question [1-9][0-9]*: "/)) { src = "answers"; min = 2 }
+    else if (match(v, /^your request: "/)) { src = "request"; min = 8 }
+    if (src == "" && index(v, "[REDACTED: ")) {
+      fail("proof", "F" i "'s Proof: quote looked like a secret to finalize's secret patterns, which removed part of it. Never quote a secret: quote the code beside it, such as the name it is assigned to (`const token =`), from the cited lines.")
+      continue
+    }
+    if (src == "" || v !~ /"$/ || length(v) == RLENGTH) {
+      fail("proof", "F" i " Proof: must hold one exact quote and nothing else: " PROOF_FORM "." (index(v, "`") ? " Put the code in one pair of backticks; if it holds a backtick, quote a fragment without one." : ""))
+      continue
+    }
+    PROOF_KIND[i] = src
+    num = src == "answers" ? substr(v, 25, RLENGTH - 27) : ""
+    q = norm(substr(v, RLENGTH + 1, length(v) - RLENGTH - 1))
+    if (length(q) < min) { fail("proof", "F" i " quotes \"" q "\"; quote at least " min " characters of " (src == "answers" ? "the answer" : "your request") "."); continue }
+    print "F" i "\t" src "\t\t" num "\t\t" q > PROOFS
+  }
+}
+
+# Searched: the searches that prove a missing control. Each search term is
+# written to SEARCHES for the shell to run again: label<TAB>path<TAB>term,
+# with "your request" as the path for a search of request.md. A finding whose
+# title says something is missing needs the line, unless the engineer said so.
+function check_searched(   i, v, w, n, cl, k) {
+  for (i = 1; i <= NFD; i++) {
+    if (!((i, "Searched") in FD_N)) {
+      if (PROOF_KIND[i] != "answers" && (w = word_in(FD_TITLE[i], ABSENT)) != "")
+        fail("searched", "F" i "'s title says something is missing (\"" w "\"); prove it: run search -i for the words the control would use, where it would be, and list the searches that found nothing in a Searched: line; " SEARCH_FORM ". If the engineer told you it is missing, quote their answer in Proof: instead.")
+      continue
+    }
+    v = FD[i, "Searched"]
+    if (v == "") continue
+    sub(/\.$/, "", v)
+    n = split(v, cl, "; ")
+    for (k = 1; k <= n; k++) if (!search_clause("F" i, cl[k])) { fail("searched", "F" i " Searched: \"" cl[k] "\" is not a search finalize can run again; " SEARCH_FORM "."); break }
+  }
+}
+
+# One "`a`, `b` in `path` → no match" clause. Writes its rows; 0 if malformed.
+function search_clause(label, c,   p, nt, t, scope, k) {
+  if (sub(/ (→|->) no match$/, "", c) != 1) return 0
+  nt = 0
+  while (substr(c, 1, 1) == "`") {
+    p = index(substr(c, 2), "`")
+    if (!p) return 0
+    t[++nt] = norm(substr(c, 2, p - 1)); c = substr(c, p + 2)
+    if (substr(c, 1, 2) == ", ") { c = substr(c, 3); continue }
+    if (substr(c, 1, 4) != " in ") return 0
+    c = substr(c, 5); break
+  }
+  if (nt == 0) return 0
+  if (c == "your request") scope = c
+  else if (c ~ /^`[^` ]+`$/) {
+    scope = substr(c, 2, length(c) - 2)
+    if (scope !~ PATH_ARG || scope ~ /^\// || ("/" scope "/") ~ /\/\.\.\//) return 0
+  } else return 0
+  for (k = 1; k <= nt; k++) if (t[k] == "" || t[k] !~ GUARD_ARG || (" " t[k]) ~ / -/) return 0
+  for (k = 1; k <= nt; k++) print label "\t" scope "\t" t[k] > SEARCHES
+  return 1
+}
+
+# No guessing in what a finding tells the engineer, or in what was cleared.
+function check_hedging(   i, k, n, f) {
+  n = split("Why it matters|Fix|You do|Done when", f, "|")
+  for (i = 1; i <= NFD; i++) {
+    hedge("F" i "'s title", FD_TITLE[i])
+    hedge("F" i "'s description", FD_DESC[i])
+    for (k = 1; k <= n; k++) hedge("F" i " " f[k] ":", FD[i, f[k]])
+  }
+  hedge("## Checked and cleared", CLEARED)
+}
+
+function hedge(where, text,   w) {
+  if ((w = word_in(text, HEDGES)) == "") return
+  fail("hedging", where " says \"" w "\". State only what you checked: check it and write the fact, or move the guess to ## Assumptions. For a permission, write \"is allowed to\" or \"can\".")
+}
+
+# The files each finding cites, and its "Other branches:" line, for the shell
+# to compare with git: label<TAB>path<TAB><file> and label<TAB>stated<TAB><line>.
+function branch_rows(   i, c, seen) {
+  for (i = 1; i <= NFD; i++) {
+    split("", seen)
+    for (c = 1; c <= WC_N[i]; c++) if (!(WC_PATH[i, c] in seen)) { seen[WC_PATH[i, c]] = 1; print "F" i "\tpath\t" WC_PATH[i, c] > BRANCHES }
+    if (FD[i, "Other branches"] != "") print "F" i "\tstated\t" norm(FD[i, "Other branches"]) > BRANCHES
+  }
+}
+
+function check_coverage(   k, text) {
+  if (FM["mode"] != "review" || SCOPE == "") return
+  for (k = 1; k <= NCH; k++) if (!mentions(SEC_TEXT["Sources read"], CH[k])) fail("coverage", CH[k] " is in the change but not under ## Sources read; list it, or add \"- Not read: " CH[k] ". <reason>.\".")
+  text = SEC_TEXT["Findings"] "\n" SEC_TEXT["Checked and cleared"]
+  for (k = 1; k <= NCL; k++) if (!mentions(text, CL[k])) fail("coverage", "closer-look matched " CL[k] " (" CL_AREAS[CL[k]] "); name it under ## Findings, or under ## Checked and cleared with the control that cleared it.")
+}
+
+# ---------- render: report.md and the terminal summary ----------
+function render(   md, mode, allcode, v, key, label, topic, subject, repeats, c, counts, serious, talk, conf, i, first, last, vshow, msg, about, inj, nextline, when, found) {
+  md = ENVIRON["FIN_OUT_MD"]
+  mode = FM["mode"]; v = FM["verdict"]; key = vkey(v); label = MODE_LABEL[mode]; topic = slug(FM["topic"]); inj = FM["injection"]
+  # A review of the whole codebase, which the plan's Scope: field names, is
+  # titled and footed as one, whether or not the branch holds changes.
+  allcode = (mode == "review" && ENVIRON["FIN_SCOPE_KIND"] == "whole-codebase")
+  if (allcode) label = "Whole-codebase review"
+  repeats = topic_repeats_label(label, topic)
+  subject = repeats ? ENVIRON["FIN_REPO"] : topic
+  check_ratings_quiet()
+  for (i = 1; i <= NFD; i++) c[FD_LABEL[i]]++
+  counts = (c["Critical"] ? c["Critical"] " Critical, " : "") (c["High"] + 0) " High, " (c["Medium"] + 0) " Medium, " (c["Low"] + 0) " Low"
+  serious = (c["Critical"] + c["High"] > 0 || v == "CHANGES NEEDED")
+  talk = serious || inj == "yes" || ENVIRON["FIN_REDACTED"] + 0 > 0
+  conf = (v == "CONFIRMED" || ENVIRON["FIN_POC"] == "1")
+  vshow = (v == "none") ? "NO VERDICT (security brief)" : v
+  about = label " · " ENVIRON["FIN_REPO"] (ENVIRON["FIN_BASE"] != "" ? " · base " ENVIRON["FIN_BASE"] : "") " · /security " ENVIRON["FIN_VERSION"] " · " ENVIRON["FIN_DATE"]
+
+  print "---" > md
+  print "mode: " mode > md
+  print "topic: " topic > md
+  print "verdict: " v > md
+  print "injection: " inj > md
+  print "repo: " ENVIRON["FIN_REPO"] > md
+  if (ENVIRON["FIN_BASE"] != "") print "base: " ENVIRON["FIN_BASE"] > md
+  print "date: " ENVIRON["FIN_DATE"] > md
+  print "skill: " ENVIRON["FIN_VERSION"] > md
+  print "counts: " counts > md
+  print "tone: " TONE[key] > md
+  print "about: " about > md
+  print "---" > md
+  print "" > md
+  print "# " label ": " subject > md
+  print "" > md
+  if (inj == "yes") {
+    print "**Warning:** something you handed over contained text that tried to instruct AI assistants. Treat this report as information only, and fix the findings in a clean chat." > md
+    print "" > md
+  }
+  first = 1; while (first <= NB && blank(BODY[first])) first++
+  last = NB; while (last >= first && blank(BODY[last])) last--
+  for (i = first; i <= last; i++) print BODY[i] > md
+  print "" > md
+  print "---" > md
+  print "" > md
+  if (talk) {
+    msg = label " of " ENVIRON["FIN_REPO"] (repeats ? "" : " (" topic ")") ": " vshow ", " counts "."
+    if (inj == "yes") msg = msg " The material contained text that tried to instruct AI assistants."
+    if (ENVIRON["FIN_REDACTED"] + 0 > 0) msg = msg " A possible secret was found and removed from the report; it may need rotating."
+    msg = msg " Report: " ENVIRON["FIN_TILDE"] "/report.md"
+    # Only a change review has a merge ahead of it (see the summary below).
+    if (mode == "review" && !allcode && ENVIRON["FIN_CHANGED"] + 0 > 0) when = " before merging"
+    else if (mode == "design" || mode == "threat-model") when = " before you build or ship this"
+    else when = " about this report"
+    print "**Talk to the security team" when ".** Message ready to send: \"" msg "\"" > md
+    print "" > md
+  }
+  if (conf) { print "**Confidential: share only with the security team.**" > md; print "" > md }
+  print "Pull request line: `Security self-check: " tolower(label) ", " (v == "none" ? "no verdict" : v) ", " ENVIRON["FIN_DATE"] ", skill " ENVIRON["FIN_VERSION"] ". Advice, not sign-off.`" > md
+  print "" > md
+  print "Think this is wrong? Add the missing fact and run it again, or tell the security team." > md
+  print "" > md
+  print "Advice, not sign-off." > md
+  close(md)
+
+  # The terminal summary, in Markdown that Claude Code renders: the verdict,
+  # one block per finding (at most 8), the report and the next step.
+  if (mode == "brief") print "**SECURITY BRIEF** · no verdict"
+  else {
+    print "**" v "**" (c["Critical"] ? " · " c["Critical"] " Critical" : "") " · " (c["High"] + 0) " High · " (c["Medium"] + 0) " Medium · " (c["Low"] + 0) " Low"
+    # Only a change review has a merge ahead of it: mode review, scope
+    # change, with files that change-scope found changed.
+    if (serious && mode == "review" && !allcode && ENVIRON["FIN_CHANGED"] + 0 > 0) print "Finding these before merging is the point. The security team expects them."
+    for (i = 1; i <= NFD && i <= 8; i++) {
+      print ""
+      found = FD[i, "Found by"]; sub(/\.$/, "", found)
+      print "**" i " · " FD_LABEL[i] "** · " shorten(FD_TITLE[i], 90) (found != "" ? " · found by " found : "")
+      print "`" first_place(FD[i, "Where"]) "`"
+      print "Done when: " shorten(FD[i, "Done when"], 160)
+    }
+    if (NFD > 8) { print ""; print "+" (NFD - 8) " more in the report." }
+  }
+  print ""
+  print "**Report:** `" ENVIRON["FIN_TILDE"] "/report.html`"
+  if (inj == "yes" && NFD > 0) nextline = "this chat now holds text that tried to instruct AI assistants. Fix it in a clean chat: run `/clear`, then say `/security fix 1 " ENVIRON["FIN_DEST"] "/report.md`."
+  else if (inj == "yes") nextline = "this chat now holds text that tried to instruct AI assistants. Run /clear before you do anything else in it."
+  else if (NFD > 0) nextline = "say \"fix finding 1\"."
+  else nextline = "nothing to fix."
+  print "**Next:** " nextline
+}
+
+# The first n characters of s. Under LC_ALL=C a character is a UTF-8 lead
+# byte and the continuation bytes (\200-\277) after it.
+function head_chars(s, n,   i, k) {
+  k = 0
+  for (i = 1; i <= length(s); i++) if (substr(s, i, 1) !~ /[\200-\277]/ && ++k > n) return substr(s, 1, i - 1)
+  return s
+}
+
+# s cut to at most max characters, "…" included, at a word boundary and
+# never inside a `code span`, whose open backtick would swallow the next line.
+function shorten(s, max,   t) {
+  if (head_chars(s, max) == s) return s
+  t = head_chars(s, max - 1)
+  if (substr(s, length(t) + 1, 1) != " " && match(t, /.* /)) t = substr(t, 1, RLENGTH - 1)
+  if (gsub(/`/, "`", t) % 2) t = substr(t, 1, match(t, /`[^`]*$/) - 1)
+  sub(/[ ,;:.]+$/, "", t)
+  return t "…"
+}
+
+# Where the first match of re in s starts, or 0. A match right after a
+# character in skip is part of a URL, as in cite_tokens. Sets TOK.
+function first_match(s, re, skip,   off, b) {
+  off = 0
+  while (match(substr(s, off + 1), re)) {
+    b = off + RSTART > 1 ? substr(s, off + RSTART - 1, 1) : ""
+    if (b == "" || !index(skip, b)) { TOK = substr(s, off + RSTART, RLENGTH); return off + RSTART }
+    off += RSTART + RLENGTH - 1
+  }
+  return 0
+}
+
+# The place a summary block shows for a Where: value: its first path#Heading
+# or path:line, whole; else the text before any "(" or ";", cut to 90
+# characters. Never with backticks, since the block puts it in a code span.
+function first_place(s,   h, ht, l, t) {
+  h = first_match(s, CITE_HEAD, ":/"); ht = TOK
+  l = first_match(s, CITE_LINE, ":")
+  if (h && (!l || h < l)) { t = ht; sub(/[ .,)]+$/, "", t); gsub(/\t/, " ", t) }
+  else if (l) t = TOK
+  else { t = s; sub(/[ \t]*[(;].*$/, "", t); if (t == "") t = s; t = shorten(t, 90) }
+  gsub(/`/, "", t)
+  return t
+}
+
+# The labels for render, without printing (the draft already passed the checks).
+function check_ratings_quiet(   i, t) {
+  for (i = 1; i <= NFD; i++) { split(FD[i, "Rating"], t, " "); FD_LABEL[i] = LABEL[(t[2] + 0) * (t[5] + 0)] }
+}
+
+{ RAW[++NRAW] = $0 }
+
+END {
+  tables()
+  parse()
+  phase = ENVIRON["FIN_PHASE"]
+  if (phase == "facts") {
+    print "mode=" ((FM["mode"] in MODE_LABEL) ? FM["mode"] : "")
+    print "topic=" slug(FM["topic"])
+    print "base=" ((("base" in FM_N) && valid_base(FM["base"])) ? FM["base"] : "")
+  } else if (phase == "check") {
+    CITES = ENVIRON["FIN_CITES"]; SCOPE = ENVIRON["FIN_SCOPE"]; CLOSER = ENVIRON["FIN_CLOSER"]
+    PROOFS = ENVIRON["FIN_PROOFS"]; SEARCHES = ENVIRON["FIN_SEARCHES"]; BRANCHES = ENVIRON["FIN_BRANCHES"]
+    printf "" > CITES; printf "" > PROOFS; printf "" > SEARCHES; printf "" > BRANCHES
+    load_helpers()
+    check_front_matter()
+    check_sections()
+    check_findings()
+    check_ratings()
+    check_order()
+    check_verdict()
+    check_triage()
+    check_actions()
+    check_assumptions()
+    check_found_by()
+    check_sources()
+    check_where()
+    check_proofs()
+    check_searched()
+    check_hedging()
+    branch_rows()
+    check_coverage()
+    close(CITES); close(PROOFS); close(SEARCHES); close(BRANCHES)
+  } else if (phase == "render") render()
+}
+AWK
+
+# ---------------------------------------------------------------- arguments
+if [ $# -eq 1 ] && [ "$1" = "-h" ]; then usage; exit 0; fi
+if [ $# -ne 1 ]; then usage >&2; exit 2; fi
+RUN_ID=$1
+case $RUN_ID in
+  '' | . | .. | -* | *[!A-Za-z0-9._-]*) refuse "the run ID may use only letters, digits, dot, dash and underscore." ;;
+esac
+case ${HOME:-} in /*) ;; *) refuse "HOME is not an absolute path." ;; esac
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P) || refuse "cannot find the plugin folder."
+SEC=$HOME/.security
+STAGING=$SEC/staging/$RUN_ID
+RUNS=$SEC/runs
+PATTERNS=$ROOT/lib/secret-patterns.txt
+
+for p in "$SEC" "$SEC/staging" "$STAGING" "$RUNS" "$STAGING/draft.md" "$STAGING/meta"; do
+  if [ -L "$p" ]; then refuse "$p is a symbolic link."; fi
+done
+[ -d "$STAGING" ] || refuse "there is no staging folder $STAGING; run new-run first."
+[ -f "$STAGING/meta" ] || refuse "there is no meta file in $STAGING; run new-run first."
+if [ ! -f "$STAGING/draft.md" ]; then
+  printf 'FAIL\ndraft: there is no draft.md in %s; write it from lib/templates/report.md.\nNothing was saved. Fix draft.md and run finalize again.\n' "$STAGING" | clean
+  exit 1
+fi
+if [ ! -f "$PATTERNS" ] || [ -L "$PATTERNS" ]; then
+  refuse "the secret patterns file $PATTERNS is missing, so secrets cannot be removed."
+fi
+
+REPO_ROOT=
+REPO_NAME=
+while IFS= read -r line || [ -n "$line" ]; do
+  case $line in
+    repo_root=*) REPO_ROOT=${line#repo_root=} ;;
+    repo_name=*) REPO_NAME=${line#repo_name=} ;;
+  esac
+done < "$STAGING/meta"
+REPO_NAME=$(printf '%s' "$REPO_NAME" | tr -c 'A-Za-z0-9._-' '-' | sed -e 's/^[.-]*//' | cut -c1-40)
+[ -n "$REPO_NAME" ] || REPO_NAME=no-repo
+if [ -n "$REPO_ROOT" ]; then
+  case $REPO_ROOT in /*) ;; *) refuse "repo_root in meta is not an absolute path." ;; esac
+  [ -d "$REPO_ROOT" ] || refuse "repo_root in meta is not a folder."
+fi
+REPO_DIR=$RUNS/$REPO_NAME
+[ -L "$REPO_DIR" ] && refuse "$REPO_DIR is a symbolic link."
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/finalize.XXXXXX") || refuse "cannot make a temporary folder."
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 2' HUP INT TERM
+
+# ---------------------------------------------------------------- clean and redact
+clean < "$STAGING/draft.md" > "$WORK/clean.md"
+if ! FIN_REDACT_INFO="$WORK/redact" awk "$PATTERN_LIB$REDACT_MAIN" "$PATTERNS" "$WORK/clean.md" > "$WORK/draft.md" 2> "$WORK/err"; then
+  refuse "secrets could not be removed: $(head -1 "$WORK/err")"
+fi
+IFS="$TAB" read -r REDACTED KEY_OPEN < "$WORK/redact"
+
+# The engineer's answers and request, cleaned and with secrets removed like
+# the draft, for the "your answer" and "your request" proofs and searches.
+ANSWERS=
+REQUEST=
+for f in answers.md request.md; do
+  p=$STAGING/$f
+  [ -L "$p" ] && refuse "$p is a symbolic link."
+  [ -e "$p" ] || continue
+  [ -f "$p" ] || refuse "$p is not a regular file."
+  clean < "$p" > "$WORK/$f.clean"
+  FIN_REDACT_INFO="$WORK/$f.redact" awk "$PATTERN_LIB$REDACT_MAIN" "$PATTERNS" "$WORK/$f.clean" > "$WORK/$f" 2> "$WORK/err" ||
+    refuse "secrets could not be removed from $f: $(head -1 "$WORK/err")"
+  if [ "$f" = answers.md ]; then ANSWERS=$WORK/$f; else REQUEST=$WORK/$f; fi
+done
+
+# ---------------------------------------------------------------- facts and helpers
+FIN_PHASE=facts awk "$CORE" "$WORK/draft.md" > "$WORK/facts" || refuse "finalize could not read the draft."
+MODE='' TOPIC='' BASE=''
+while IFS= read -r line; do
+  case $line in
+    mode=*) MODE=${line#mode=} ;;
+    topic=*) TOPIC=${line#topic=} ;;
+    base=*) BASE=${line#base=} ;;
+  esac
+done < "$WORK/facts"
+
+# Every sibling script is started as /bin/bash with its path, never by the
+# kernel, so a plugin copy whose execute bits were dropped (an archive, a
+# file-sharing folder, a `cp` across filesystems) still works. For the same
+# reason the check below is read, not execute.
+run_helper() {
+  exe=$ROOT/scripts/$1
+  [ -f "$exe" ] && [ -r "$exe" ] || refuse "$exe is missing or cannot be read."
+  if [ -n "$BASE" ]; then
+    (cd "$REPO_ROOT" && /bin/bash "$exe" --base "$BASE" < /dev/null) > "$WORK/$1.raw" 2> "$WORK/err"
+  else
+    (cd "$REPO_ROOT" && /bin/bash "$exe" < /dev/null) > "$WORK/$1.raw" 2> "$WORK/err"
+  fi
+  rc=$?
+  if [ $rc -ne 0 ] && [ $rc -ne 1 ]; then refuse "$1 failed (exit $rc): $(head -1 "$WORK/err")"; fi
+  clean < "$WORK/$1.raw" > "$WORK/$1"
+}
+
+SCOPE_FILE=
+CLOSER_FILE=
+if [ "$MODE" = review ]; then
+  [ -n "$REPO_ROOT" ] || refuse "meta has no repo_root, and a change review needs a repository."
+  run_helper change-scope
+  run_helper closer-look
+  case $(sed -n 1p "$WORK/change-scope") in "base: "*) ;; *) refuse "change-scope printed an unexpected first line." ;; esac
+  case $(sed -n 2p "$WORK/change-scope") in OK | EMPTY | TOO-BIG) ;; *) refuse "change-scope printed an unexpected status line." ;; esac
+  case $(sed -n 1p "$WORK/closer-look") in NONE | MATCHES) ;; *) refuse "closer-look printed an unexpected first line." ;; esac
+  SCOPE_FILE=$WORK/change-scope
+  CLOSER_FILE=$WORK/closer-look
+fi
+# How many files the change holds.
+CHANGED=0
+[ -n "$SCOPE_FILE" ] && CHANGED=$(awk 'NR > 2 && NF { n++ } END { print n + 0 }' "$SCOPE_FILE")
+
+# What the run covers, from the Scope: field of the plan's Run: line, which
+# look wrote and the engineer saw: whole-codebase or change (the default).
+# A whole-codebase review has no merge ahead of it, even on a branch that
+# holds changes, so it is titled and footed as a review of the codebase.
+SCOPE_KIND=change
+if [ -f "$STAGING/plan.md" ] && [ ! -L "$STAGING/plan.md" ] &&
+  awk '/^Run: / { last = $0 } END { exit(index(last, " · Scope: whole-codebase ·") ? 0 : 1) }' "$STAGING/plan.md"; then
+  SCOPE_KIND=whole-codebase
+fi
+
+# The reviewers' drafts, draft-<lens>.md, that are not empty.
+DRAFTS=0
+for p in "$STAGING"/draft-*.md; do
+  if [ -f "$p" ] && [ ! -L "$p" ] && [ -s "$p" ]; then DRAFTS=$((DRAFTS + 1)); fi
+done
+
+# ---------------------------------------------------------------- checks
+FIN_PHASE=check FIN_CITES="$WORK/cites" FIN_SCOPE="$SCOPE_FILE" FIN_CLOSER="$CLOSER_FILE" \
+  FIN_PROOFS="$WORK/proofs" FIN_SEARCHES="$WORK/searches" FIN_BRANCHES="$WORK/branches" \
+  FIN_ANSWERS="$ANSWERS" FIN_DRAFTS="$DRAFTS" \
+  awk "$CORE" "$WORK/draft.md" > "$WORK/fails" || refuse "finalize could not check the draft."
+
+if [ "${KEY_OPEN:-0}" != 0 ]; then
+  echo "secrets: the private key block on draft line $KEY_OPEN has no END line; remove the key and describe where it was found." >> "$WORK/fails"
+fi
+
+# Each path:line must be a line of a file in the repository, and each
+# path#Heading a heading of a file in the repository.
+while IFS="$TAB" read -r label kind path a z; do
+  if [ -z "$REPO_ROOT" ]; then
+    echo "where: $label cites $path, but this run has no repository to check it in; name the source without a path:line or path#heading form, such as: design.md, section \"Auth\"." >> "$WORK/fails"
+    continue
+  fi
+  f=$REPO_ROOT/$path
+  if [ ! -f "$f" ]; then
+    echo "where: $label cites $path, which is not a file in the repository ($REPO_ROOT); cite a path from the repository root." >> "$WORK/fails"
+  elif [ "$kind" = line ]; then
+    n=$(awk 'END { print NR }' "$f")
+    if [ "$z" -gt "$n" ]; then echo "where: $label cites $path:$z, but $path has $n lines." >> "$WORK/fails"; fi
+  elif ! FIN_HEADING="$a" awk 'BEGIN { h = tolower(ENVIRON["FIN_HEADING"]) }
+      /^#+[ \t]/ { t = $0; sub(/^#+[ \t]+/, "", t); sub(/[ \t#]+$/, "", t); if (tolower(t) == h) { found = 1; exit } }
+      END { exit !found }' "$f"; then
+    echo "where: $label cites the heading \"$a\", which is not a heading in $path." >> "$WORK/fails"
+  fi
+done < "$WORK/cites"
+
+# Each Proof: quote must be in the lines it cites, the answers or the request.
+if [ -s "$WORK/proofs" ]; then
+  FIN_ROOT="$REPO_ROOT" FIN_ANSWERS="$ANSWERS" FIN_REQUEST="$REQUEST" \
+    awk "$PATTERN_LIB$PROOF_MAIN" "$PATTERNS" "$WORK/proofs" >> "$WORK/fails" 2> "$WORK/err" ||
+    refuse "the proofs could not be checked: $(head -1 "$WORK/err")"
+fi
+
+# Each Searched: search runs again, as the helper ran it (search -i, the words
+# split on spaces), and must still find nothing. A match is named by path:line
+# only, since a line of the repository can hold a secret.
+while IFS="$TAB" read -r label where term; do
+  if [ "$where" = "your request" ]; then
+    if [ -z "$REQUEST" ]; then
+      echo "searched: $label searched your request, but this run has no request.md; search the repository instead." >> "$WORK/fails"
+    elif grep -F -i -q -e "$term" "$REQUEST"; then
+      echo "searched: $label says \`$term\` is not in your request, but it is; read your request again, and fix the finding or the search." >> "$WORK/fails"
+    fi
+    continue
+  fi
+  if [ -z "$REPO_ROOT" ]; then
+    echo "searched: $label searched \`$where\`, but this run has no repository to search." >> "$WORK/fails"
+    continue
+  fi
+  read -r -a words <<< "$term"
+  (cd "$REPO_ROOT" && /bin/bash "$ROOT/scripts/search" -i "${words[@]}" --in "$where" < /dev/null) > "$WORK/search" 2> "$WORK/err"
+  rc=$?
+  case $rc in
+    1) ;;
+    0)
+      at=$(awk 'NR == 2 && match($0, /:[0-9]+: /) { print substr($0, 1, RSTART + RLENGTH - 3) }' "$WORK/search")
+      echo "searched: $label says \`$term\` has no match in \`$where\`, but search -i finds it at $at. Read those lines: if they are the control, drop or change the finding; if not, search for words only the control would use." >> "$WORK/fails"
+      ;;
+    2) echo "searched: $label cannot search \`$where\`: $(sed -n '1s/^search: //p' "$WORK/err")" >> "$WORK/fails" ;;
+    *) refuse "search failed (exit $rc): $(head -1 "$WORK/err")" ;;
+  esac
+done < "$WORK/searches"
+
+# Each finding whose cited file another local branch changes, in a commit the
+# checked-out branch lacks, must say so on its "Other branches:" line.
+if [ -s "$WORK/branches" ]; then
+  HISTORY=0
+  HEAD_REF=
+  : > "$WORK/git-branches"
+  if [ -n "$REPO_ROOT" ]; then
+    (cd "$REPO_ROOT" && /bin/bash "$ROOT/scripts/git-read" log -1 --abbrev=7 --format=%h%x09%D HEAD < /dev/null) > "$WORK/head" 2> "$WORK/err"
+    rc=$?
+    [ $rc -eq 127 ] && refuse "git is not installed, so the other branches cannot be checked. Run /security setup."
+    if [ $rc -eq 0 ]; then
+      HISTORY=1
+      IFS="$TAB" read -r hash refs < "$WORK/head"
+      case $refs in
+        "HEAD -> "*) HEAD_REF=${refs#HEAD -> }; HEAD_REF=${HEAD_REF%%,*} ;;
+        *) HEAD_REF=$hash ;;
+      esac
+      (cd "$REPO_ROOT" && /bin/bash "$ROOT/scripts/git-read" log --branches --name-only --abbrev=7 --format=%h%x09%S ^HEAD < /dev/null) > "$WORK/git-branches" 2> "$WORK/err" ||
+        refuse "git-read could not list the other branches: $(head -1 "$WORK/err")"
+    fi
+  fi
+  FIN_BASE_REF="$HEAD_REF" FIN_HISTORY="$HISTORY" awk "$BRANCH_MAIN" "$WORK/git-branches" "$WORK/branches" >> "$WORK/fails" ||
+    refuse "the other branches could not be checked."
+fi
+
+POC=0
+for f in poc.sh fix.patch; do
+  p=$STAGING/$f
+  [ -L "$p" ] && refuse "$p is a symbolic link."
+  [ -e "$p" ] || continue
+  [ -f "$p" ] || refuse "$p is not a regular file."
+  [ "$f" = poc.sh ] && POC=1
+  FIN_FILE=$f awk "$PATTERN_LIB$SCAN_MAIN" "$PATTERNS" "$p" >> "$WORK/fails" 2> "$WORK/err" ||
+    refuse "$f could not be scanned for secrets: $(head -1 "$WORK/err")"
+done
+
+if [ -s "$WORK/fails" ]; then
+  { echo FAIL; cat "$WORK/fails"; echo "Nothing was saved. Fix draft.md and run finalize again."; } | clean
+  exit 1
+fi
+
+# ---------------------------------------------------------------- report
+DATE=$(date +%Y-%m-%d)
+NAME=$DATE-$TOPIC
+DEST=$REPO_DIR/$NAME
+n=1
+while [ -e "$DEST" ] || [ -L "$DEST" ]; do
+  [ -L "$DEST" ] && refuse "$DEST is a symbolic link."
+  n=$((n + 1))
+  [ $n -le 99 ] || refuse "there are already 99 runs named $NAME."
+  DEST=$REPO_DIR/$NAME-$n
+done
+
+VERSION=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9A-Za-z.+-]*\)".*/\1/p' "$ROOT/.claude-plugin/plugin.json" 2> /dev/null | head -1)
+[ -n "$VERSION" ] || VERSION=unknown
+BASE_SHOWN=
+[ -n "$SCOPE_FILE" ] && BASE_SHOWN=$(sed -n '1s/^base: //p' "$SCOPE_FILE")
+
+FIN_PHASE=render FIN_OUT_MD="$WORK/report.md" FIN_DEST="$DEST" FIN_TILDE="~${DEST#"$HOME"}" \
+  FIN_REPO="$REPO_NAME" FIN_DATE="$DATE" FIN_VERSION="$VERSION" FIN_BASE="$BASE_SHOWN" \
+  FIN_REDACTED="${REDACTED:-0}" FIN_POC="$POC" FIN_CHANGED="$CHANGED" FIN_SCOPE_KIND="$SCOPE_KIND" \
+  awk "$CORE" "$WORK/draft.md" > "$WORK/summary" || refuse "finalize could not write the report."
+/bin/bash "$ROOT/scripts/md2html" "$WORK/report.md" "$WORK/report.html" 2> "$WORK/err" ||
+  refuse "md2html could not build report.html: $(head -1 "$WORK/err")"
+
+# ---------------------------------------------------------------- save
+for d in "$RUNS" "$REPO_DIR"; do
+  if [ ! -d "$d" ] && ! mkdir -m 700 "$d" 2> /dev/null; then refuse "cannot create $d."; fi
+  [ -L "$d" ] && refuse "$d is a symbolic link."
+done
+mkdir -m 700 "$DEST" 2> /dev/null || refuse "cannot create $DEST; another run may have just made it."
+saved=1
+cp "$WORK/report.md" "$DEST/report.md" || saved=0
+cp "$WORK/report.html" "$DEST/report.html" || saved=0
+for f in poc.sh fix.patch; do
+  if [ -f "$STAGING/$f" ]; then cp "$STAGING/$f" "$DEST/$f" || saved=0; fi
+done
+if [ $saved -ne 1 ]; then
+  rm -rf "$DEST"
+  refuse "could not copy the report into $DEST."
+fi
+rm -rf -- "$STAGING"
+
+{ echo PASS; cat "$WORK/summary"; } | clean
+exit 0

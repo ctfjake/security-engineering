@@ -1,0 +1,111 @@
+#!/bin/bash
+# search: find fixed text in the repo's files for the /security helper.
+#
+# Usage:
+#   search [-i] <words...> [--in <path>]
+#   search -h                      print this help
+#
+# Looks for the words, joined by single spaces, as fixed text (not a regular
+# expression) in every text file under <path>, a file or folder given
+# relative to the repo root (the default is the whole repo). -i, only as the
+# first argument, ignores letter case. --in <path> comes last. Any other
+# argument starting with "-" is refused, so words may not start with "-".
+#
+# Prints MATCHES, then one line per matching line, sorted by path, then line:
+#   <path>:<line>: <text>
+# <path> is relative to the repo root and <text> is cut to 200 characters. At
+# most 200 such lines, then "TRUNCATED <n> more". Prints NONE if nothing
+# matches.
+#
+# The repo, the checks on <path>, and the folders and files left out are the
+# same as for list-files (see list-files -h): .git, node_modules, vendor, dist
+# and build folders, symbolic links, binary files and files over 1 MiB are
+# skipped. Names are printed safely (control characters become "?"), and
+# terminal control characters and Unicode direction controls are removed from
+# all printed text.
+#
+# Exit codes: 0 MATCHES; 1 NONE; 2 usage error or refusal. Read-only.
+
+LC_ALL=C
+export LC_ALL
+PATH=/usr/bin:/bin
+export PATH
+unset CDPATH
+
+case ${BASH_SOURCE[0]} in */*) here=${BASH_SOURCE[0]%/*} ;; *) here=. ;; esac
+here=$(cd -P -- "$here" && pwd -P) || exit 2
+. "$here/list-files" || exit 2
+LF_NAME=search
+MAX_LINES=200
+
+case ${1:-} in
+  -h | --help) lf_usage; exit 0 ;;
+  '') lf_usage >&2; exit 2 ;;
+esac
+
+icase=
+if [ "$1" = -i ]; then
+  icase=-i
+  shift
+fi
+words=()
+inpath=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --in)
+      [ $# -eq 2 ] || lf_refuse "--in <path> must come last, with one path"
+      inpath=$2
+      shift 2
+      ;;
+    -*) lf_refuse "unknown option $1. Usage: search [-i] <words> [--in <path>]. Words may not start with -." ;;
+    *)
+      words+=("$1")
+      shift
+      ;;
+  esac
+done
+[ ${#words[@]} -gt 0 ] || lf_refuse "no words to search for. Usage: search [-i] <words> [--in <path>]"
+query="${words[*]}"
+case $query in *[[:cntrl:]]*) lf_refuse "the words have control characters" ;; esac
+
+lf_find_root
+lf_path "$inpath"
+cd -P -- "$LF_ROOT" || lf_refuse "cannot open the repo root"
+start=.${LF_REL:+/$LF_REL}
+depth=()
+[ "$LF_KIND" = dir ] && depth=(-mindepth 1)
+
+# Text files that match, sorted by name. Names stay NUL-separated until shown.
+hits=()
+while IFS= read -r -d '' f; do
+  hits+=("$f")
+done < <(lf_walk "$start" files "${depth[@]}" |
+  xargs -0 -r grep -l -I -F $icase --null -e "$query" -- 2>/dev/null | sort -z)
+
+if [ ${#hits[@]} -eq 0 ]; then
+  echo NONE
+  exit 1
+fi
+total=$(printf '%s\0' "${hits[@]}" |
+  xargs -0 -r grep -h -c -I -F $icase -e "$query" -- 2>/dev/null |
+  awk '{ n += $1 } END { print n + 0 }')
+
+echo MATCHES
+left=$MAX_LINES
+for f in "${hits[@]}"; do
+  [ "$left" -gt 0 ] || break
+  shown=${f#./}
+  # First line is the name, then grep's "<line>:<text>" lines; all cleaned.
+  out=$({
+    printf '%s\n' "${shown//[[:cntrl:]]/?}"
+    grep -n -I -F $icase -m "$left" -e "$query" -- "$f" 2>/dev/null
+  } | lf_clean | awk 'NR == 1 { name = $0; next }
+    { i = index($0, ":"); print name ":" substr($0, 1, i - 1) ": " substr($0, i + 1, 200) }')
+  [ -n "$out" ] || continue
+  printf '%s\n' "$out"
+  nl=${out//[!$'\n']/}
+  left=$((left - ${#nl} - 1))
+done
+printed=$((MAX_LINES - left))
+[ "$total" -gt "$printed" ] && echo "TRUNCATED $((total - printed)) more"
+exit 0

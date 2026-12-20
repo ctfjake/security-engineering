@@ -1,0 +1,82 @@
+#!/bin/bash
+# guard-probe: prove the /security guard is protecting this chat.
+#
+# Usage:
+#   guard-probe        print one line: "guard: live" or "guard: off"
+#   guard-probe -h     print this help
+#
+# The locked-down helper runs this as its first command. Claude Code runs the
+# guard hook before the command: the guard writes the marker
+# ~/.security/guard-live/<session id> and allows the call, so a marker written
+# for this chat moments ago is proof that the guard decided this very call.
+# No model has to read an error message to tell whether the guard is on.
+#
+# It prints exactly one of:
+#   guard: live   the marker is there, holds this chat's session ID and was
+#                 written in the last 15 seconds
+#   guard: off    no such marker, so no guard ran: /security setup must run
+#                 before the helper reads anything
+#
+# The session ID comes from CLAUDE_CODE_SESSION_ID, which Claude Code sets for
+# every Bash call and which equals the session_id the guard reads from the
+# hook call. Where that variable is not set, any marker written in the last 15
+# seconds counts, since the guard writes one only when it decides a call.
+#
+# It also removes markers older than a day. Exit codes: 0 live, 1 off, 2 usage
+# error or HOME is unusable (which prints "guard: off" too, because a helper
+# that cannot check must not go on). Writes only inside ~/.security/guard-live.
+
+LC_ALL=C
+export LC_ALL
+unset CDPATH
+umask 077
+
+MAX_AGE=15
+
+usage() { /usr/bin/awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+off() { printf 'guard: off\n'; exit "${1:-1}"; }
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  '') ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+home=${HOME:-}
+while [ "${home%/}" != "$home" ]; do home=${home%/}; done
+case "$home" in /*) ;; *) off 2 ;; esac
+dir="$home/.security/guard-live"
+[ -d "$dir" ] || off
+[ ! -L "$dir" ] || off
+
+now=$(/bin/date +%s) || off 2
+case "$now" in ''|*[!0-9]*) off 2 ;; esac
+
+# fresh <file>: 0 when the file is a regular file you own, holding
+# "live <epoch>" with an epoch no more than MAX_AGE seconds old.
+fresh() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || return 1
+  read -r word stamp < "$1" 2>/dev/null || return 1
+  [ "$word" = live ] || return 1
+  case "$stamp" in ''|*[!0-9]*) return 1 ;; esac
+  age=$((now - stamp))
+  [ "$age" -ge -2 ] && [ "$age" -le "$MAX_AGE" ]
+}
+
+live=1
+sid=${CLAUDE_CODE_SESSION_ID:-}
+case "$sid" in
+  ''|*[!A-Za-z0-9._-]*|.*)
+    # No session ID to match: any marker the guard wrote just now will do.
+    for f in "$dir"/*; do fresh "$f" && { live=0; break; }; done ;;
+  *)
+    # The marker is named nosession when the tool call the guard decided
+    # carried no session ID it could use.
+    { fresh "$dir/$sid" || fresh "$dir/nosession"; } && live=0 ;;
+esac
+
+/usr/bin/find "$dir" -mindepth 1 -maxdepth 1 -type f -mmin +1440 -delete 2>/dev/null
+
+[ "$live" = 0 ] || off
+printf 'guard: live\n'
+exit 0

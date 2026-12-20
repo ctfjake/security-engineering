@@ -1,0 +1,6 @@
+{
+  "name": "security-engineering",
+  "version": "0.1.0",
+  "description": "Security help while you build: quick answers and reviews in minutes. Untrusted text is read only by a locked-down helper.",
+  "license": "MIT"
+}

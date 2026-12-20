@@ -1,0 +1,479 @@
+#!/bin/bash
+# md2html: turn a /security report.md into one self-contained report.html.
+#
+# Usage: md2html <in.md> <out.html>
+#        md2html -h
+#
+# Converts only the report subset that finalize writes: front matter (shown
+# as the verdict banner), headings, paragraphs, lists, tables, **bold**,
+# `inline code`, fenced code blocks, ```mermaid diagrams, "### F<n>."
+# finding cards with "Key: value" lines, and a final "---" footer. Any other
+# line is shown as plain text, so nothing in report.md is hidden from the page.
+# Every character of content is HTML-escaped. The page has inline CSS for
+# light and dark mode, a strict Content-Security-Policy, no links and no
+# network requests.
+#
+# Scripts: a page with no drawn diagram has none. A ```mermaid block is drawn
+# only if it is a flowchart, graph, sequenceDiagram or stateDiagram(-v2) with
+# none of the lines mermaid_rules bans (settings, HTML, character codes,
+# click, links, styling); otherwise it is shown as a code block with a note
+# saying why. When a diagram is drawn, the page inlines lib/vendor/
+# mermaid.min.js and a start-up script, and its CSP allows exactly those two
+# by SHA-256 hash ('unsafe-inline' and 'unsafe-eval' are never allowed for
+# scripts). The escaped diagram source stays readable without scripts.
+#
+# Reads <in.md> and lib/vendor/mermaid.min.js; writes only <out.html>
+# (refuses a symbolic link there).
+#
+# Exit codes: 0 written, 2 usage error or refusal.
+
+set -u
+LC_ALL=C
+export LC_ALL
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+if [ $# -eq 1 ] && [ "$1" = "-h" ]; then usage; exit 0; fi
+if [ $# -ne 2 ]; then usage >&2; exit 2; fi
+IN=$1
+OUT=$2
+if [ ! -f "$IN" ]; then echo "md2html: $IN is not a file." >&2; exit 2; fi
+if [ -L "$OUT" ]; then echo "md2html: refusing to write through the symbolic link $OUT." >&2; exit 2; fi
+LIB=$(cd "$(dirname "$0")/.." && pwd -P)/lib/vendor/mermaid.min.js
+MARK='<!--md2html:scripts-->'
+
+# The start-up script: draw each <pre class="mermaid"> with Mermaid's strict
+# security level, in colors that match the CSS below. If Mermaid cannot draw
+# one, its source stays on the page under a note.
+read -r -d '' INIT <<'JS'
+(async function () {
+  var dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var c = dark
+    ? { panel: '#16202a', node: '#123a38', edge: '#4fd1c5', ink: '#e6edf3', muted: '#93a3b3', zone: '#0f161d', zoneLine: '#f3b45a', note: '#382710' }
+    : { panel: '#ffffff', node: '#dff3f0', edge: '#0f766e', ink: '#17212b', muted: '#5a6876', zone: '#f5f7f9', zoneLine: '#a15c07', note: '#fdf1da' };
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    suppressErrorRendering: true,
+    htmlLabels: false,
+    flowchart: { htmlLabels: false },
+    theme: 'base',
+    darkMode: dark,
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif',
+    themeVariables: {
+      fontSize: '14px', background: c.panel, textColor: c.ink, lineColor: c.muted,
+      primaryColor: c.node, primaryBorderColor: c.edge, primaryTextColor: c.ink,
+      secondaryColor: c.zone, tertiaryColor: c.zone, edgeLabelBackground: c.panel,
+      clusterBkg: c.zone, clusterBorder: c.zoneLine,
+      actorBkg: c.node, actorBorder: c.edge, actorTextColor: c.ink, signalColor: c.muted, signalTextColor: c.ink,
+      noteBkgColor: c.note, noteBorderColor: c.zoneLine, noteTextColor: c.ink
+    },
+    themeCSS: '.cluster rect { stroke-dasharray: 6 4; } .edgeLabel rect { opacity: 1; } .edge-thickness-normal, .edge-thickness-thick { stroke-width: 1.5px; }'
+  });
+  var diagrams = document.querySelectorAll('pre.mermaid');
+  for (var i = 0; i < diagrams.length; i++) {
+    var pre = diagrams[i];
+    try {
+      pre.innerHTML = (await mermaid.render('diagram-' + (i + 1), pre.textContent)).svg;
+    } catch (e) {
+      var note = document.createElement('p');
+      note.className = 'codelabel';
+      note.textContent = 'Diagram shown as text: Mermaid could not draw it.';
+      pre.before(note);
+    }
+  }
+})();
+JS
+
+# The CSP hashes of the library and the start-up script, only for a report
+# with a ```mermaid block. They stay empty, and every diagram is shown as
+# text, if the library is missing, could close its <script> element, or
+# cannot be hashed.
+LIB_HASH=
+INIT_HASH=
+sha256_b64() { openssl dgst -sha256 -binary | openssl base64 -A; }
+if grep -qE '^[[:space:]]*```+[[:space:]]*mermaid[[:space:]]*$' "$IN" &&
+  [ -f "$LIB" ] && [ ! -L "$LIB" ] && [ -r "$LIB" ] && ! grep -qiE '</?script' "$LIB"; then
+  LIB_HASH=$(sha256_b64 < "$LIB" 2> /dev/null)
+  INIT_HASH=$(printf '%s' "$INIT" | sha256_b64 2> /dev/null)
+  B64='^[A-Za-z0-9+/]{43}=$'
+  if ! [[ $LIB_HASH =~ $B64 && $INIT_HASH =~ $B64 ]]; then LIB_HASH=; INIT_HASH=; fi
+fi
+
+read -r -d '' CSS <<'CSS'
+:root {
+  --paper: #f5f7f9; --panel: #ffffff; --ink: #17212b; --muted: #5a6876; --line: #d9e0e7;
+  --accent: #0f766e; --accent-soft: #dff3f0; --code: #eef2f6;
+  --crit: #8f1d14; --crit-soft: #f8d7d3;
+  --high: #b42318; --high-soft: #fde8e6;
+  --med: #a15c07; --med-soft: #fdf1da;
+  --low: #2f6f3e; --low-soft: #e3f4e7;
+  --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #0f161d; --panel: #16202a; --ink: #e6edf3; --muted: #93a3b3; --line: #2a3846;
+    --accent: #4fd1c5; --accent-soft: #123a38; --code: #0c1319;
+    --crit: #ffb4ab; --crit-soft: #4a1512;
+    --high: #ff8a80; --high-soft: #3b1a18;
+    --med: #f3b45a; --med-soft: #382710;
+    --low: #7ddc94; --low-soft: #17321f;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--paper); color: var(--ink); font: 16px/1.55 var(--font-body); }
+main { max-width: 860px; margin: 0 auto; padding: 32px 16px 80px; display: flex; flex-direction: column; gap: 20px; }
+header.top { display: flex; flex-direction: column; gap: 10px; }
+.kicker { font: 12.5px var(--font-mono); color: var(--muted); }
+h1 { font-size: 28px; line-height: 1.2; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 18px; margin: 0; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+h3 { font-size: 16px; margin: 0; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; overflow-wrap: anywhere; }
+h4 { font-size: 15px; margin: 0; }
+p { margin: 0; max-width: 72ch; overflow-wrap: anywhere; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+.verdict { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 14px 16px; border-radius: 8px; border-left: 5px solid var(--muted); background: var(--code); }
+.verdict b { font-size: 18px; letter-spacing: .02em; }
+.verdict.tone-high { background: var(--high-soft); border-left-color: var(--high); }
+.verdict.tone-high b { color: var(--high); }
+.verdict.tone-med { background: var(--med-soft); border-left-color: var(--med); }
+.verdict.tone-med b { color: var(--med); }
+.verdict.tone-low { background: var(--low-soft); border-left-color: var(--low); }
+.verdict.tone-low b { color: var(--low); }
+.meta { color: var(--muted); font-size: 14px; }
+.pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.pill-crit { background: var(--crit); color: var(--panel); }
+.pill-high { background: var(--high-soft); color: var(--high); }
+.pill-med { background: var(--med-soft); color: var(--med); }
+.pill-low { background: var(--low-soft); color: var(--low); }
+.pill-none { background: var(--code); color: var(--muted); border: 1px solid var(--line); }
+.warn { background: var(--high-soft); border-left: 4px solid var(--high); padding: 12px 16px; border-radius: 6px; max-width: none; }
+.finding { border: 1px solid var(--line); border-left: 5px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.finding.sev-crit { border-left-color: var(--crit); }
+.finding.sev-high { border-left-color: var(--high); }
+.finding.sev-med { border-left-color: var(--med); }
+.finding.sev-low { border-left-color: var(--low); }
+.fid { font-family: var(--font-mono); color: var(--muted); font-weight: 500; }
+dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; font-size: 14.5px; }
+dt { color: var(--muted); }
+dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.rating { font-family: var(--font-mono); font-size: 13px; background: var(--code); padding: 8px 10px; border-radius: 6px; overflow-wrap: anywhere; }
+.reason { font-size: 14px; color: var(--muted); }
+ol, ul { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 8px; max-width: 76ch; }
+li { overflow-wrap: anywhere; }
+li .done { display: block; font-size: 14px; color: var(--muted); }
+li.notread { color: var(--muted); }
+li.missing::marker { color: var(--med); }
+code, pre { font-family: var(--font-mono); font-size: 13.5px; }
+:not(pre) > code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 0; overflow-x: auto; }
+.codelabel { font: 12.5px var(--font-mono); color: var(--muted); }
+pre.mermaid:has(svg) { background: var(--panel); text-align: center; padding: 16px; overflow-x: auto; }
+pre.mermaid svg { max-width: 100%; height: auto; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+footer.foot { font-size: 13.5px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+footer.foot strong { color: var(--ink); }
+@media (max-width: 560px) { dl { grid-template-columns: 1fr; } dt { margin-top: 6px; } }
+@media print { body { background: #fff; } section, .finding { break-inside: avoid; } }
+CSS
+
+read -r -d '' PROG <<'AWK'
+# Tables: severity label -> class, verdict tone -> class.
+function tables() {
+  SEV["Critical"] = "crit"; SEV["High"] = "high"; SEV["Medium"] = "med"; SEV["Low"] = "low"
+  TONE["high"] = "high"; TONE["med"] = "med"; TONE["low"] = "low"; TONE["none"] = "none"
+}
+
+# Mermaid lines that could run code, load something, change settings or
+# put HTML on the page, matched in lower case. A diagram with any of them is
+# shown as text. Mermaid decodes #60; and &lt; codes into characters, so
+# those are banned with "<" itself.
+function mermaid_rules() {
+  ban("%%[{]", "a %%{ settings directive")
+  ban("<", "HTML")
+  ban("javascript:", "a javascript: link")
+  ban("@[{]", "an @{ shape setting")
+  ban("[&#][a-z0-9]+;", "a character code such as #60; or &lt;")
+  ban("(^|[^a-z0-9_])(click|href)([^a-z0-9_]|$)", "click or href")
+  ban("(^|[^a-z0-9_])call[ \t]+[a-z_$][a-z0-9_$.]*[(]", "a function call")
+  ban("(^|;)[ \t]*(links?|properties|details|style|classdef|class|linkstyle)([^a-z0-9_]|$)", "a link menu or styling line")
+}
+function ban(re, why) { BAN[++NBAN] = re; WHY[NBAN] = why }
+
+# Why the mermaid block between fence lines a and b cannot be drawn, or ""
+# when it can. Line numbers count from the first line inside the fence.
+function mermaid_check(a, b,   j, t, low, k, typed) {
+  if (ENVIRON["MD2HTML_LIB_HASH"] == "" || ENVIRON["MD2HTML_INIT_HASH"] == "") return "the diagram library is missing or damaged"
+  for (j = a + 1; j < b; j++) {
+    t = trim(L[j])
+    if (t == "") continue
+    if (!typed) {
+      typed = 1
+      if (t !~ /^(flowchart|graph)([ \t]+(TB|TD|BT|RL|LR))?[ \t]*;?$/ && t != "sequenceDiagram" && t !~ /^stateDiagram(-v2)?$/)
+        return "line " (j - a) " is not flowchart, graph, sequenceDiagram or stateDiagram-v2"
+      continue
+    }
+    low = tolower(t)
+    for (k = 1; k <= NBAN; k++) if (low ~ BAN[k]) return "line " (j - a) " has " WHY[k]
+  }
+  return typed ? "" : "it is empty"
+}
+
+# Pair the fences as block() will, and decide each mermaid block up front,
+# because the CSP in <head> depends on whether any diagram is drawn.
+function mermaid_scan(   i, open) {
+  for (i = start; i <= N; i++) {
+    if (L[i] !~ /^[ \t]*```/) continue
+    if (open) { if (open in MER) MER[open] = mermaid_check(open, i); open = 0; continue }
+    open = i
+    if (fence_text(L[i]) == "mermaid") MER[i] = "the code block is never closed"
+  }
+  for (i in MER) if (MER[i] == "") DRAWN++
+}
+
+function esc(s) {
+  gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s)
+  gsub(/"/, "\\&quot;", s); gsub(/'/, "\\&#39;", s)
+  return s
+}
+
+function bold(s,   out) {
+  out = ""
+  while (match(s, /\*\*[^*]+\*\*/)) {
+    out = out substr(s, 1, RSTART - 1) "<strong>" substr(s, RSTART + 2, RLENGTH - 4) "</strong>"
+    s = substr(s, RSTART + RLENGTH)
+  }
+  return out s
+}
+
+# Escape, then mark up `code` spans and **bold** outside them.
+function inline(s,   out, p, q) {
+  out = ""
+  while ((p = index(s, "`")) > 0) {
+    q = index(substr(s, p + 1), "`")
+    if (q == 0) break
+    out = out bold(esc(substr(s, 1, p - 1))) "<code>" esc(substr(s, p + 1, q - 1)) "</code>"
+    s = substr(s, p + q + 1)
+  }
+  return out bold(esc(s))
+}
+
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function out(s) { print s }
+
+function close_para(   cls) {
+  if (PARA == "") return
+  cls = (PARA_FIRST ~ /^\*\*Warning:\*\*/) ? " class=\"warn\"" : ""
+  out("<p" cls ">" PARA "</p>")
+  PARA = ""
+}
+function close_list() {
+  if (LIST == "") return
+  out("</li></" LIST ">")
+  LIST = ""
+}
+function close_table() {
+  if (!TABLE) return
+  out("</tbody></table></div>")
+  TABLE = 0
+}
+function close_dl() {
+  if (!DL) return
+  out("</dl>")
+  DL = 0
+}
+function close_blocks() { close_para(); close_list(); close_table(); close_dl() }
+function close_finding() { close_blocks(); if (FINDING) { out("</article>"); FINDING = 0 } }
+function close_section() { close_finding(); if (SECTION) { out("</section>"); SECTION = 0 } }
+
+function cells(line, tag,   n, c, i, s) {
+  sub(/^[ \t]*\|/, "", line); sub(/\|[ \t]*$/, "", line)
+  n = split(line, c, "|")
+  s = "<tr>"
+  for (i = 1; i <= n; i++) s = s "<" tag ">" inline(trim(c[i])) "</" tag ">"
+  return s "</tr>"
+}
+
+function list_item(kind, text, num,   cls, p) {
+  if (LIST != kind) { close_blocks(); out("<" kind (num != "" && num + 0 != 1 ? " start=\"" (num + 0) "\"" : "") ">"); LIST = kind }
+  else out("</li>")
+  cls = ""
+  if (text ~ /^Not read:/) cls = " class=\"notread\""
+  else if (text ~ /^Missing:/) cls = " class=\"missing\""
+  p = index(text, " Done when: ")
+  if (p > 0) out("<li" cls ">" inline(substr(text, 1, p - 1)) "<span class=\"done\">" inline(substr(text, p + 1)) "</span>")
+  else out("<li" cls ">" inline(text))
+}
+
+# The severity of a finding card, read from its "Rating: ... (Label)" line.
+function card_severity(i,   j, lab) {
+  for (j = i + 1; j <= N; j++) {
+    if (L[j] ~ /^#/ || L[j] == "---") break
+    if (L[j] ~ /^Rating: .*\((Critical|High|Medium|Low)\)[ \t]*$/) {
+      lab = L[j]; sub(/^.*\(/, "", lab); sub(/\).*$/, "", lab)
+      return lab
+    }
+  }
+  return ""
+}
+
+function heading(i, line,   level, text, lab, id) {
+  match(line, /^#+/); level = RLENGTH; text = trim(substr(line, level + 1))
+  if (level == 1) {
+    if (i == TITLE_AT) return
+    close_section(); out("<h2>" inline(text) "</h2>"); return
+  }
+  if (level == 2) {
+    close_section(); out("<section>"); SECTION = 1
+    out("<h2>" inline(text) "</h2>"); return
+  }
+  if (level == 3) {
+    close_finding()
+    if (match(text, /^F[0-9]+\. /)) {
+      id = substr(text, 1, RLENGTH - 2); text = substr(text, RLENGTH + 1)
+      lab = card_severity(i)
+      out("<article class=\"finding" (lab in SEV ? " sev-" SEV[lab] : "") "\">"); FINDING = 1
+      out("<h3>" (lab in SEV ? "<span class=\"pill pill-" SEV[lab] "\">" lab "</span>" : "") "<span class=\"fid\">" esc(id) "</span> " inline(text) "</h3>")
+    } else out("<h3>" inline(text) "</h3>")
+    return
+  }
+  close_blocks(); out("<h4>" inline(text) "</h4>")
+}
+
+function field(line,   p, key, val) {
+  p = index(line, ": "); key = substr(line, 1, p - 1); val = substr(line, p + 2)
+  if (key == "Rating") { close_blocks(); out("<div class=\"rating\">Rating: " inline(val) "</div>"); return }
+  if (key == "Reason") { close_blocks(); out("<p class=\"reason\">Reason: " inline(val) "</p>"); return }
+  close_para(); close_list(); close_table()
+  if (!DL) { out("<dl>"); DL = 1 }
+  out("<dt>" esc(key) "</dt><dd>" inline(val) "</dd>")
+}
+
+# Text after a fence's backticks is shown as a label, so nothing is hidden.
+function fence_text(line) { sub(/^[ \t]*```+/, "", line); return trim(line) }
+
+function block(i, line,   t) {
+  if (CODE) {
+    if (line ~ /^[ \t]*```/) {
+      if (CODE == 2) out("<pre class=\"mermaid\">" CODEBUF "</pre>")
+      else out("<pre><code>" CODEBUF "</code></pre>")
+      CODE = 0; CODEBUF = ""; CODEN = 0
+      if ((t = fence_text(line)) != "") out("<p class=\"codelabel\">" esc(t) "</p>")
+    } else CODEBUF = CODEBUF (CODEN++ ? "\n" : "") esc(line)
+    return
+  }
+  if (SKIP[i]) return
+  if (line ~ /^[ \t]*```/) {
+    close_blocks(); CODE = 1
+    if (i in MER) {
+      if (MER[i] == "") CODE = 2
+      else out("<p class=\"codelabel\">Diagram shown as text: " esc(MER[i]) ".</p>")
+      return
+    }
+    if ((t = fence_text(line)) != "") out("<p class=\"codelabel\">" esc(t) "</p>")
+    return
+  }
+  if (line ~ /^[ \t]*$/) { close_blocks(); return }
+  if (line == "---") { close_section(); out("<footer class=\"foot\">"); FOOT = 1; return }
+  if (line ~ /^#+ /) { heading(i, line); return }
+  if (line ~ /^[ \t]*\|/) {
+    if (!TABLE) {
+      close_blocks(); out("<div class=\"scroll\"><table>"); TABLE = 1
+      if (L[i + 1] ~ /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/) {
+        out("<thead>" cells(line, "th") "</thead><tbody>"); SKIP[i + 1] = 1; return
+      }
+      out("<tbody>")
+    }
+    out(cells(line, "td")); return
+  }
+  if (line ~ /^[-*] /) { list_item("ul", substr(line, 3), ""); return }
+  if (match(line, /^[0-9]+\. /)) { list_item("ol", substr(line, RLENGTH + 1), substr(line, 1, RLENGTH - 2)); return }
+  if (LIST != "" && line ~ /^[ \t]+[^ \t]/) { out(inline(trim(line))); return }
+  if (FINDING && line ~ /^[A-Z][A-Za-z -]*: /) { field(line); return }
+  close_list(); close_table(); close_dl()
+  if (PARA == "") { PARA_FIRST = line; PARA = inline(line) } else PARA = PARA "\n" inline(line)
+}
+
+{ L[++N] = $0 }
+
+END {
+  tables()
+  start = 1
+  if (N > 0 && L[1] == "---") {
+    for (j = 2; j <= N && L[j] != "---"; j++) {
+      p = index(L[j], ":")
+      if (p > 1) FM[substr(L[j], 1, p - 1)] = trim(substr(L[j], p + 1))
+    }
+    if (j <= N) start = j + 1
+    else delete FM
+  }
+  mermaid_rules(); mermaid_scan()
+  title = "Security report"
+  for (j = start; j <= N; j++) if (L[j] ~ /^# /) { title = trim(substr(L[j], 3)); TITLE_AT = j; break }
+
+  out("<!DOCTYPE html>")
+  out("<html lang=\"en\">")
+  out("<head>")
+  out("<meta charset=\"utf-8\">")
+  csp = "default-src 'none'; style-src 'unsafe-inline'"
+  if (DRAWN) csp = csp "; script-src 'sha256-" ENVIRON["MD2HTML_LIB_HASH"] "' 'sha256-" ENVIRON["MD2HTML_INIT_HASH"] "'"
+  out("<meta http-equiv=\"Content-Security-Policy\" content=\"" csp "\">")
+  out("<meta name=\"referrer\" content=\"no-referrer\">")
+  out("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+  out("<title>" esc(title) "</title>")
+  out("<style>\n" ENVIRON["MD2HTML_CSS"] "\n</style>")
+  out("</head>")
+  out("<body>")
+  out("<main>")
+  out("<header class=\"top\">")
+  out("<p class=\"kicker\">/security report</p>")
+  out("<h1>" inline(title) "</h1>")
+  if ("verdict" in FM) {
+    tone = ((FM["tone"] in TONE) ? TONE[FM["tone"]] : "none")
+    pills = ""
+    n = split(FM["counts"], part, ", ")
+    for (k = 1; k <= n; k++) {
+      split(part[k], w, " ")
+      if (w[1] + 0 > 0 && (w[2] in SEV)) pills = pills "<span class=\"pill pill-" SEV[w[2]] "\">" esc(w[1] " " w[2]) "</span>"
+    }
+    if (pills == "") pills = "<span class=\"pill pill-none\">No findings</span>"
+    out("<div class=\"verdict tone-" tone "\"><b>" esc(FM["verdict"] == "none" ? "No verdict" : FM["verdict"]) "</b>" pills "</div>")
+    if ("about" in FM) out("<p class=\"meta\">" esc(FM["about"]) "</p>")
+  }
+  out("</header>")
+  for (i = start; i <= N; i++) block(i, L[i])
+  if (CODE) out("<pre><code>" CODEBUF "</code></pre>")
+  close_section()
+  if (FOOT) out("</footer>")
+  out("</main>")
+  if (DRAWN) out(ENVIRON["MD2HTML_MARK"])
+  out("</body>")
+  out("</html>")
+}
+AWK
+
+TMP=$(mktemp "$OUT.XXXXXX") || { echo "md2html: cannot write next to $OUT." >&2; exit 2; }
+PAGE=$(mktemp "$OUT.XXXXXX") || { rm -f "$TMP"; echo "md2html: cannot write next to $OUT." >&2; exit 2; }
+trap 'rm -f "$TMP" "$PAGE"' EXIT
+if ! MD2HTML_CSS="$CSS" MD2HTML_MARK="$MARK" MD2HTML_LIB_HASH="$LIB_HASH" MD2HTML_INIT_HASH="$INIT_HASH" \
+  awk "$PROG" "$IN" > "$PAGE"; then
+  echo "md2html: could not convert $IN." >&2
+  exit 2
+fi
+# The marker line is printed only by awk (content is escaped, so it never
+# has a raw "<"). Each script's text is exactly the bytes that were hashed.
+if grep -qxF -- "$MARK" "$PAGE"; then
+  {
+    awk -v m="$MARK" '$0 == m { exit } { print }' "$PAGE"
+    printf '<script>' && cat "$LIB" && printf '</script>\n<script>%s</script>\n' "$INIT"
+    awk -v m="$MARK" 'seen { print } $0 == m { seen = 1 }' "$PAGE"
+  } > "$TMP" && mv -f "$TMP" "$PAGE" || { echo "md2html: could not add the diagram scripts." >&2; exit 2; }
+fi
+chmod 600 "$PAGE"
+mv -f "$PAGE" "$OUT" || exit 2
+exit 0

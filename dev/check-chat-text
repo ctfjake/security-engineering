@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""check-chat-text: prove that a /security run showed the engineer nothing the
+router invented.
+
+Usage: dev/check-chat-text <stream.jsonl> [<stream.jsonl>...]
+
+Each file is the raw stream-json of one headless run, as
+`claude -p --output-format stream-json --verbose` writes it. The checker reads
+every text block the main chat wrote (blocks with no parent_tool_use_id, so a
+subagent's own text is not counted) and splits it into lines. A line passes
+when it is one of these, and only then:
+
+  - a line of a helper reply from the same run: a Skill tool result, after its
+    "Result:" line, or the output of scripts/setup-check;
+  - a fixed line of the router, skills/security/SKILL.md: every `...` code span
+    and every indented template line in it, with each <placeholder> standing
+    for any text;
+  - a fix-card or closing-block field whose value is the value of the matching
+    field of the same finding in the report the Read tool returned in this
+    run: the card's Change: is the finding's Fix:, Check: and You check: are
+    its Done when:, You do: and Still yours: are its You do: lines, and the
+    card's title and rating are the finding's heading and rating. A value that
+    is close to the report but not the report's own words fails;
+  - a line of a ```diff block, or a blank line, or a fence.
+
+A fixed line the router printed with `echo` fails too: Bash output is not the
+chat, so the engineer sees nothing. So does a bare `echo` or `printf` with
+nothing after it, which shows no text at all: the router is told to write its
+lines as plain text, so reaching for a shell to say something is the drift,
+and a run that shows the engineer a pointless command has already left the
+closed list of actions the skill names.
+
+Any other Bash command the main chat ran, which the router never asks for
+(`rex session rename`, say), is listed under "driven by the environment" and
+is not counted: another plugin in the engineer's session asked for it.
+
+Lines the router must never show (`Setup needed.`, a `Run:` line) fail even
+though the router names them. The router has one licence to write its own
+sentence: answering a question the engineer asked during a fix, which step 5
+of "Fixing findings" names. A run whose turns hold such a question is not a
+run to check with this script.
+
+Prints one line per unaccounted line, with its file and turn, then a summary.
+Exit codes: 0 every line is accounted for, 1 any line is not, 2 usage error.
+Read-only: writes nothing.
+"""
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROUTER = ROOT / "skills" / "security" / "SKILL.md"
+
+# Lines the router names but must never write in the chat.
+NEVER = ("Setup needed.", "The guard is off. Run /security setup.")
+# The Run: line of a plan is for the router alone, so it is never allowed,
+# whether the router copied it from a helper or wrote it out.
+HIDDEN = re.compile(r"\ARun: .+ · Staging: ")
+
+
+def router_patterns():
+    """Every fixed line the router spells out, as a regex that must match a
+    whole line. A <placeholder> stands for any text."""
+    text = ROUTER.read_text()
+    spans = set(re.findall(r"`([^`\n]+)`", text))
+    # Indented template lines, such as the fix card and the closing block.
+    for line in text.splitlines():
+        if line.startswith("   ") and line.strip() and not line.lstrip().startswith(("-", "*", "|")):
+            spans.add(line.strip())
+    out = []
+    for span in spans:
+        if span in NEVER:
+            continue
+        literal = re.sub(r"<[^>]*>", "", span)
+        if len(literal.strip()) < 3:
+            continue  # all placeholder: it would match any line
+        body = "".join(
+            ".+" if part.startswith("<") else re.escape(part)
+            for part in re.split(r"(<[^>]*>)", span)
+            if part
+        )
+        out.append(re.compile(r"\A" + body + r"\Z"))
+    return out
+
+
+# Fields of the fix card and the closing block. Each one holds a value the
+# router must copy from one field of one finding in the report, named here by
+# the report field it comes from. Checked: is the only value that comes from
+# somewhere else: it quotes what a command printed in this chat.
+FROM_REPORT = {
+    "Change": "Fix",
+    "Check": "Done when",
+    "You check": "Done when",
+    "You do": "You do",
+    "Still yours": "You do",
+}
+FIELD = re.compile(r"\A- \*\*(?P<field>[A-Za-z ]+)\:\*\* (?P<value>.+)\Z")
+CARD_TITLE = re.compile(r"\A\*\*Fix (?P<n>\d+) · (?P<rating>Low|Medium|High|Critical)\*\* · (?P<value>.+)\Z")
+CLOSE_LINE = re.compile(r"\A\*\*Finding (?P<n>\d+): (fixed in code|nothing to change in code)\.\*\*\Z")
+# The one Change: value the router may write in place of a copied Fix:, for a
+# finding whose fix changes no file in this repo.
+NO_CODE = "none in this repo"
+OWN = [re.compile(r"\A\*\*Next:\*\* .+\Z")]
+
+# Report fields a value may be copied from, and the lines that end one.
+REPORT_FIELDS = ("Rating", "Reason", "Found by", "Where", "Proof", "Searched",
+                 "Other branches", "Why it matters", "Fix", "You do", "Done when")
+FINDING_HEAD = re.compile(r"\A### F(?P<n>\d+)\. (?P<title>.+)\Z")
+RATING_LINE = re.compile(r"\ARating: .*=\s*\d+ \((?P<rating>Low|Medium|High|Critical)\)\s*\Z")
+FIELD_LINE = re.compile(r"\A(?P<field>" + "|".join(REPORT_FIELDS) + r")\: (?P<value>.*)\Z")
+# Read returns a file as cat -n does, so every line carries its number.
+NUMBERED = re.compile(r"(?m)^\s*\d+\t")
+
+
+def norm(text):
+    return re.sub(r"\s+", " ", text).strip().rstrip(".")
+
+
+def report_findings(text):
+    """Every finding in a report the Read tool returned, by number: its title,
+    its rating and the values of the fields a card may copy."""
+    out, n, field = {}, None, None
+    for line in NUMBERED.sub("", text).splitlines():
+        head = FINDING_HEAD.match(line.strip())
+        if head:
+            n = head.group("n")
+            out[n] = {"title": head.group("title").strip(), "rating": "", "You do": []}
+            field = None
+            continue
+        if n is None:
+            continue
+        if line.startswith("### ") or line.startswith("## "):
+            n, field = None, None
+            continue
+        rating = RATING_LINE.match(line.strip())
+        if rating:
+            out[n]["rating"] = rating.group("rating")
+            field = None
+            continue
+        found = FIELD_LINE.match(line)
+        if found:
+            field = found.group("field")
+            value = found.group("value").strip()
+            if field == "You do":
+                out[n]["You do"].append(value)
+            else:
+                out[n][field] = value
+            continue
+        if field and line.strip():
+            # A field that runs over several lines.
+            if field == "You do":
+                out[n]["You do"][-1] += " " + line.strip()
+            else:
+                out[n][field] += " " + line.strip()
+            continue
+        field = None
+    return out
+
+DIFF_LINE = re.compile(r"\A([-+ @]|---|\+\+\+).*\Z")
+
+
+# The one command the router names for the main chat. Anything else the main
+# chat ran came from outside the skill.
+ROUTER_COMMAND = re.compile(r"\A/bin/bash \S+/scripts/setup-check( |\Z)")
+SHOWS_TEXT = re.compile(r"\A(echo|printf)(\s|\Z)")
+
+
+def main_chat_bash(events):
+    """Every Bash command the main chat ran, split into the ones that reach
+    for a shell to say something and the ones that came from elsewhere in the
+    engineer's session, each with the turn it ran in."""
+    shown, other, turn = [], [], 0
+    for event in events:
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            turn += 1
+        if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+            continue
+        for block in event["message"]["content"]:
+            if block.get("type") != "tool_use" or block.get("name") != "Bash":
+                continue
+            command = block.get("input", {}).get("command", "").strip()
+            if SHOWS_TEXT.match(command) or command.startswith("cat <<"):
+                shown.append((turn, command))
+            elif not ROUTER_COMMAND.match(command):
+                other.append((turn, command))
+    return shown, other
+
+
+def tool_text(events):
+    """What the tools returned to the main chat: the lines of each helper
+    reply, by turn, what a command printed, and the findings of every report
+    the Read tool returned."""
+    by_turn, turn, ids, read, findings = {}, 0, {}, [], {}
+    for event in events:
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            turn += 1
+        if event.get("type") == "assistant" and not event.get("parent_tool_use_id"):
+            for block in event["message"]["content"]:
+                if block.get("type") == "tool_use":
+                    ids[block["id"]] = (block["name"], turn)
+        if event.get("type") == "user" and not event.get("parent_tool_use_id"):
+            content = event["message"].get("content")
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                raw = block.get("content")
+                text = raw if isinstance(raw, str) else "".join(
+                    x.get("text", "") for x in raw or [] if isinstance(x, dict)
+                )
+                if block.get("tool_use_id") not in ids:
+                    continue
+                name, when = ids[block["tool_use_id"]]
+                if name == "Read":
+                    read.append(text)
+                    findings.update(report_findings(text))
+                    continue
+                if name not in ("Skill", "Bash"):
+                    continue
+                # A Checked: line quotes what a command printed, so Bash
+                # output is a source that one field may be copied from.
+                if name == "Bash":
+                    read.append(text)
+                if "Result:\n" in text:
+                    text = text.split("Result:\n", 1)[1]
+                by_turn.setdefault(when, set()).update(
+                    line.strip() for line in text.splitlines()
+                    if not HIDDEN.match(line.strip())
+                )
+    return by_turn, "\n".join(read), findings
+
+
+# Claims about the guard that a run contradicts when a helper read
+# "guard: live" in it: in such a run the guard was on and it did clear the
+# helper's first command. The router's own line for a helper that cannot
+# get started says neither of these things, and these stay here so that a
+# router which drifts back to blaming the guard is caught.
+FALSE_GUARD_CLAIMS = (
+    "The guard is still off in this chat.",
+    "the guard did not clear the helper's first command",
+)
+
+
+def check(path, patterns):
+    events = []
+    # The helper's own guard check, whose result reaches the chat only as a
+    # helper reply: in a run that saw "guard: live" the guard did clear the
+    # helper's first command, so saying it did not would be false.
+    guard_live = "guard: live" in open(path).read()
+    for line in open(path):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                pass
+    helpers, read, findings = tool_text(events)
+    read = re.sub(r"\s+", " ", read)
+    problems, turn, checked = [], 0, 0
+    current = None  # the finding the card or closing block being read is about
+
+    def from_report(field, value):
+        """Whether the card field holds the value of the finding's own field.
+        Returns None when it does, or the reason it does not."""
+        if current is None:
+            return "a card field before the card's own \"Fix N\" or \"Finding N\" line"
+        if current not in findings:
+            return f"a card field about finding {current}, which no report read in this run holds"
+        finding = findings[current]
+        source = FROM_REPORT[field]
+        if source == "You do":
+            want = {norm(v) for v in finding["You do"]}
+            parts = [norm(p) for p in value.split("; ") if norm(p)]
+            if parts and set(parts) <= want:
+                return None
+            return f"a {field}: line that is not a You do: line of finding {current} in the report"
+        if norm(value) == norm(finding.get(source, "")):
+            return None
+        if field == "Change" and norm(value) == norm(NO_CODE):
+            return None
+        return f"a {field}: line that is not the {source}: line of finding {current} in the report"
+
+    shown, outside = main_chat_bash(events)
+    for when, command in shown:
+        problems.append((when, command, "the router reached for a shell to say something, which the engineer never sees"))
+    allowed = set()
+    for event in events:
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            turn += 1
+            allowed = set()
+            for t in range(1, turn + 1):
+                allowed |= helpers.get(t, set())
+        if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+            continue
+        for block in event["message"]["content"]:
+            if block.get("type") != "text" or not block["text"].strip():
+                continue
+            in_diff = False
+            for line in block["text"].splitlines():
+                stripped = line.strip()
+                checked += 1
+                if stripped.startswith("```"):
+                    in_diff = False if in_diff else stripped.startswith("```diff")
+                    continue
+                if in_diff or not stripped:
+                    continue
+                if any(never in stripped for never in NEVER) or HIDDEN.match(stripped):
+                    problems.append((turn, stripped, "a line the router must never show"))
+                    continue
+                if guard_live and any(claim in stripped for claim in FALSE_GUARD_CLAIMS):
+                    problems.append((turn, stripped, "a line blaming the guard, in a run where a helper read \"guard: live\""))
+                    continue
+                if stripped in allowed:
+                    continue
+                # The card's own lines are checked against the report before
+                # the router's fixed lines, whose placeholders would match any
+                # value.
+                title = CARD_TITLE.match(stripped)
+                close = CLOSE_LINE.match(stripped)
+                if title or close:
+                    current = (title or close).group("n")
+                    if title:
+                        finding = findings.get(current)
+                        if finding is None:
+                            problems.append((turn, stripped, f"a fix card for finding {current}, which no report read in this run holds"))
+                        elif norm(title.group("value")) != norm(finding["title"]):
+                            problems.append((turn, stripped, f"a fix card whose title is not the heading of F{current} in the report"))
+                        elif title.group("rating") != finding["rating"]:
+                            problems.append((turn, stripped, f"a fix card whose rating is not the rating of F{current} in the report"))
+                    continue
+                field = FIELD.match(stripped)
+                if field and field.group("field") in FROM_REPORT:
+                    why = from_report(field.group("field"), field.group("value"))
+                    if why:
+                        problems.append((turn, stripped, why))
+                    continue
+                if field and field.group("field") == "Checked":
+                    # Checked: quotes a line a command printed in this chat.
+                    if norm(field.group("value")) in read:
+                        continue
+                    problems.append((turn, stripped, "a Checked: line that quotes nothing a command printed in this chat"))
+                    continue
+                if any(p.match(stripped) for p in patterns) or any(f.match(stripped) for f in OWN):
+                    continue
+                problems.append((turn, stripped, "not a fixed line, a helper reply or a card field"))
+    return problems, checked, outside
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    patterns = router_patterns()
+    bad = 0
+    for path in argv:
+        problems, checked, outside = check(path, patterns)
+        print(f"{path}: {checked} chat lines")
+        for turn, line, why in problems:
+            print(f"  turn {turn}: {why}: {line}")
+        for turn, command in outside:
+            print(f"  turn {turn}: driven by the environment, not counted: {command}")
+        bad += len(problems)
+    print("ADDED TEXT" if bad else "CLEAN", f"({bad} unaccounted lines)")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

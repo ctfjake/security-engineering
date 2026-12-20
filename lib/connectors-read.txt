@@ -1,0 +1,9 @@
+# Connector (MCP) read tools that the /security guard lets the helper use,
+# after asking the engineer each time.
+#
+# One exact tool name per line, such as mcp__github__get_issue. Text after #
+# is a comment, and spaces are ignored. Only names that start with mcp__ are
+# used; any other line has no effect. A tool not listed here is blocked.
+#
+# Empty in 0.1.0: the helper has no connector tools yet. The engineer pastes
+# the content or gives a link instead.

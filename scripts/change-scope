@@ -1,0 +1,322 @@
+#!/bin/bash
+# change-scope: list every file a change touches, for the /security helper.
+#
+# Usage: change-scope [--base <ref>]
+#        change-scope --lines [--base <ref>]
+#        change-scope -h
+#
+# The base is the merge-base (the commit where the branch split off) of HEAD
+# with origin/HEAD, else origin/main, else origin/master. With --base <ref>
+# it is the merge-base of HEAD with <ref>. A changed file is one that differs
+# from the base in HEAD (committed since the merge-base), in the index
+# (staged) or in the working tree (unstaged), or is untracked and not ignored.
+# Renames count as a removed file plus an added file.
+#
+# Output:
+#   base: <ref> @ <short hash of the merge-base>
+#   OK | EMPTY | TOO-BIG
+#   <file>[<TAB>binary]      one line per changed file, sorted, relative to the repository root
+# EMPTY means no file changed. TOO-BIG means more than 100 changed files or
+# more than 3000 changed lines (lines added plus lines removed in the working
+# tree against the base, plus every line of each untracked text file).
+#
+# With --lines it prints only "lines: <n>", that count of changed lines. The
+# /security look step uses it to decide how many reviewers a change gets.
+#
+# File names are read from git with -z and printed the way git prints them
+# with core.quotePath=true: a name holding a byte outside printable ASCII,
+# a double quote or a backslash is wrapped in double quotes, with \" \\ \a \b
+# \t \n \v \f \r and \ooo (octal) escapes. Every other name is printed as is.
+#
+# Git is called only through git-read. Read-only.
+#
+# Exit codes: 0 result printed (OK, EMPTY or TOO-BIG); 2 usage error, not a
+#             git repository, no base found, or git error; 127 git is not installed.
+
+case ${BASH_SOURCE[0]} in */*) cs_here=${BASH_SOURCE[0]%/*} ;; *) cs_here=. ;; esac
+cs_here=$(CDPATH= cd -- "$cs_here" && pwd -P) || exit 2
+. "$cs_here/git-read" || exit 2
+
+CS_MAX_FILES=100
+CS_MAX_LINES=3000
+
+cs_err() {
+	printf 'change-scope: %s\n' "$*" | gr_sanitize >&2
+}
+
+# Quote a raw file name the way git does with core.quotePath=true. Sets REPLY.
+cs_quote() {
+	local s=$1 out='"' b oct ch
+	case $s in
+	*[!\ -~]* | *\"* | *\\*) ;;
+	*)
+		REPLY=$s
+		return 0
+		;;
+	esac
+	for b in $(printf '%s' "$s" | od -An -v -tu1); do
+		case $b in
+		7) out="$out\\a" ;;
+		8) out="$out\\b" ;;
+		9) out="$out\\t" ;;
+		10) out="$out\\n" ;;
+		11) out="$out\\v" ;;
+		12) out="$out\\f" ;;
+		13) out="$out\\r" ;;
+		34) out="$out\\\"" ;;
+		92) out="$out\\\\" ;;
+		*)
+			if [ "$b" -lt 32 ] || [ "$b" -gt 126 ]; then
+				printf -v oct '\\%03o' "$b"
+				out="$out$oct"
+			else
+				printf -v oct '%03o' "$b"
+				printf -v ch "\\$oct"
+				out="$out$ch"
+			fi
+			;;
+		esac
+	done
+	REPLY="$out\""
+}
+
+# The repository root is the nearest directory upward holding .git (a folder,
+# or a file in a worktree or submodule).
+cs_find_root() {
+	local d=$PWD
+	while :; do
+		if [ -e "$d/.git" ]; then
+			CS_ROOT=$d
+			return 0
+		fi
+		[ "$d" = / ] && return 1
+		d=${d%/*}
+		[ -z "$d" ] && d=/
+	done
+}
+
+cs_pick_base() { # [ref]
+	local c mb=
+	CS_REF=
+	if [ -n "$1" ]; then
+		case $1 in
+		-* | *[!A-Za-z0-9._/@^~-]*)
+			cs_err "--base takes a branch, tag or commit made of letters, digits and . _ / @ ^ ~ -, not \"$1\"."
+			return 2
+			;;
+		esac
+		if ! mb=$(gr_run merge-base HEAD "$1"); then
+			cs_err "HEAD and \"$1\" share no history. Check the name, or pick another base with --base."
+			return 2
+		fi
+		CS_REF=$1
+	else
+		for c in origin/HEAD origin/main origin/master; do
+			if mb=$(gr_run merge-base HEAD "$c" 2>/dev/null); then
+				CS_REF=$c
+				break
+			fi
+		done
+		if [ -z "$CS_REF" ]; then
+			cs_err "no base found: none of origin/HEAD, origin/main or origin/master exists or shares history with HEAD. Pass --base <branch>, for example --base main."
+			return 2
+		fi
+	fi
+	case $mb in
+	'' | *[!0-9a-f]*)
+		cs_err "git gave an unexpected merge-base. Run git-read merge-base HEAD $CS_REF to see why."
+		return 2
+		;;
+	esac
+	CS_MB=$mb
+	CS_SHORT=$(gr_run log -n 1 --format=%h "$mb") || return 2
+	case $CS_SHORT in '' | *[!0-9a-f]*)
+		cs_err "git gave an unexpected short hash for $mb."
+		return 2
+		;;
+	esac
+	return 0
+}
+
+# Append the names in a "diff --numstat -z" file to names/binaries.
+cs_read_numstat() { # file count-lines(0|1)
+	local rec a d p rest
+	while IFS= read -r -d '' rec; do
+		a=${rec%%$'\t'*}
+		rest=${rec#*$'\t'}
+		d=${rest%%$'\t'*}
+		p=${rest#*$'\t'}
+		if [ "$rest" = "$rec" ] || [ "$p" = "$rest" ] || [ -z "$p" ]; then
+			cs_err "git diff --numstat gave a line it could not read. Run git-read diff --numstat $CS_MB to see it."
+			return 2
+		fi
+		case "$a:$d" in
+		-:-) printf '%s\0' "$p" >>"$CS_TMP/binaries" ;;
+		*[!0-9:]* | :* | *:)
+			cs_err "git diff --numstat gave counts it could not read. Run git-read diff --numstat $CS_MB to see them."
+			return 2
+			;;
+		*) [ "$2" = 1 ] && CS_LINES=$((CS_LINES + a + d)) ;;
+		esac
+		printf '%s\0' "$p" >>"$CS_TMP/names"
+	done <"$1"
+}
+
+cs_is_binary() { # path: a NUL in the first 8000 bytes, as git decides
+	local n
+	n=$(head -c 8000 "./$1" | tr -dc '\000' | wc -c)
+	[ "${n// /}" -gt 0 ]
+}
+
+cs_read_sorted() { # file -> REPLY_ARRAY
+	REPLY_ARRAY=()
+	local p
+	while IFS= read -r -d '' p; do REPLY_ARRAY+=("$p"); done <"$1"
+}
+
+# Fill CS_PATHS, CS_BINARY, CS_UNTRACKED (parallel arrays, sorted by name),
+# CS_LINES and CS_STATUS.
+cs_collect() {
+	local t=$CS_TMP rec xy p n i j bins untr
+	: >"$t/names"
+	: >"$t/binaries"
+	: >"$t/untracked"
+	CS_LINES=0
+	gr_run diff --numstat -z --no-renames "$CS_MB" HEAD >"$t/committed" || return 2
+	gr_run diff --cached --numstat -z --no-renames "$CS_MB" >"$t/staged" || return 2
+	gr_run diff --numstat -z --no-renames "$CS_MB" >"$t/worktree" || return 2
+	gr_run status --porcelain=v1 -z --untracked-files=all --no-renames >"$t/status" || return 2
+	cs_read_numstat "$t/committed" 0 || return 2
+	cs_read_numstat "$t/staged" 0 || return 2
+	cs_read_numstat "$t/worktree" 1 || return 2
+
+	while IFS= read -r -d '' rec; do
+		xy=${rec:0:2}
+		p=${rec:3}
+		case $xy in
+		'??') printf '%s\0' "$p" >>"$t/untracked" ;;
+		R* | C* | ?R | ?C) IFS= read -r -d '' p ;; # old name of a rename; not expected with --no-renames
+		esac
+	done <"$t/status"
+	sort -z -u "$t/untracked" >"$t/untracked.s"
+	cs_read_sorted "$t/untracked.s"
+	untr=("${REPLY_ARRAY[@]}")
+	for p in "${untr[@]}"; do
+		printf '%s\0' "$p" >>"$t/names"
+		if [ -L "./$p" ] || [ ! -f "./$p" ]; then
+			CS_LINES=$((CS_LINES + 1))
+		elif cs_is_binary "$p"; then
+			printf '%s\0' "$p" >>"$t/binaries"
+		else
+			n=$(awk 'END { print NR }' <"./$p")
+			CS_LINES=$((CS_LINES + n))
+		fi
+	done
+
+	sort -z -u "$t/names" >"$t/names.s"
+	sort -z -u "$t/binaries" >"$t/binaries.s"
+	cs_read_sorted "$t/binaries.s"
+	bins=("${REPLY_ARRAY[@]}")
+	CS_PATHS=()
+	CS_BINARY=()
+	CS_UNTRACKED=()
+	i=0
+	j=0
+	while IFS= read -r -d '' p; do
+		while [ $i -lt ${#bins[@]} ] && [[ ${bins[$i]} < $p ]]; do i=$((i + 1)); done
+		while [ $j -lt ${#untr[@]} ] && [[ ${untr[$j]} < $p ]]; do j=$((j + 1)); done
+		CS_PATHS+=("$p")
+		if [ $i -lt ${#bins[@]} ] && [ "${bins[$i]}" = "$p" ]; then CS_BINARY+=(1); else CS_BINARY+=(0); fi
+		if [ $j -lt ${#untr[@]} ] && [ "${untr[$j]}" = "$p" ]; then CS_UNTRACKED+=(1); else CS_UNTRACKED+=(0); fi
+	done <"$t/names.s"
+
+	if [ ${#CS_PATHS[@]} -eq 0 ]; then
+		CS_STATUS=EMPTY
+	elif [ ${#CS_PATHS[@]} -gt $CS_MAX_FILES ] || [ $CS_LINES -gt $CS_MAX_LINES ]; then
+		CS_STATUS=TOO-BIG
+	else
+		CS_STATUS=OK
+	fi
+	return 0
+}
+
+cs_cleanup() {
+	[ -n "${CS_TMP-}" ] && rm -rf "$CS_TMP"
+}
+
+# Shared by change-scope and closer-look: parse --base, find the root, make
+# the temp folder, pick the base and collect the files.
+cs_setup() {
+	local base=
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--base)
+			if [ $# -lt 2 ]; then
+				cs_err "--base needs a value, for example --base main."
+				return 2
+			fi
+			base=$2
+			shift 2
+			;;
+		--base=*)
+			base=${1#--base=}
+			shift
+			;;
+		*)
+			cs_err "unknown argument \"$1\". Usage: [--base <ref>]; -h for help."
+			return 2
+			;;
+		esac
+	done
+	if [ -z "$GR_GIT" ]; then
+		echo "change-scope: git is not installed. Install the Xcode command line tools (xcode-select --install) or git, then retry." >&2
+		return 127
+	fi
+	if ! cs_find_root; then
+		cs_err "not inside a git repository. Run it from the repository you want reviewed."
+		return 2
+	fi
+	cd "$CS_ROOT" || return 2
+	CS_TMP=$(mktemp -d "${TMPDIR:-/tmp}/change-scope.XXXXXX") || return 2
+	trap cs_cleanup EXIT
+	trap 'exit 130' INT TERM
+	GR_TMPDIR=$CS_TMP
+	cs_pick_base "$base" || return $?
+	cs_collect || return $?
+	return 0
+}
+
+cs_main() {
+	case ${1-} in -h | --help)
+		gr_usage "${BASH_SOURCE[0]}"
+		return 0
+		;;
+	esac
+	local i a lines=0
+	local args=()
+	for a in "$@"; do
+		if [ "$a" = --lines ]; then lines=1; else args+=("$a"); fi
+	done
+	cs_setup ${args[@]+"${args[@]}"} || return $?
+	if [ $lines = 1 ]; then
+		printf 'lines: %s\n' "$CS_LINES"
+		return 0
+	fi
+	printf 'base: %s @ %s\n%s\n' "$CS_REF" "$CS_SHORT" "$CS_STATUS"
+	i=0
+	while [ $i -lt ${#CS_PATHS[@]} ]; do
+		cs_quote "${CS_PATHS[$i]}"
+		if [ "${CS_BINARY[$i]}" = 1 ]; then
+			printf '%s\tbinary\n' "$REPLY"
+		else
+			printf '%s\n' "$REPLY"
+		fi
+		i=$((i + 1))
+	done
+	return 0
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	cs_main "$@"
+	exit $?
+fi

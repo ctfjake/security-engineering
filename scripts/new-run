@@ -1,0 +1,155 @@
+#!/bin/bash
+# new-run: start a /security run and make its staging folder.
+#
+# Usage:
+#   new-run <topic words...>
+#   new-run -h               print this help
+#
+# Makes ~/.security and ~/.security/staging (mode 700) if needed, then a new
+# run folder ~/.security/staging/<run-id>/ (mode 700). The run ID is
+# YYYYMMDD-HHMMSS-<topic>-<4 random hex digits>. The topic is the words
+# joined by "-", with every character outside A-Za-z0-9._- changed to "-",
+# repeated "." or "-" squeezed to one, "." and "-" trimmed from both ends,
+# and cut to 40 characters; it is "run" if nothing is left.
+#
+# Writes <run folder>/meta, read-only, with three lines:
+#   repo_root=<nearest folder at or above the current one holding .git;
+#              empty when there is none>
+#   repo_name=<last part of repo_root, reduced like the topic; empty when
+#              repo_root is>
+#   created=<local time, YYYY-MM-DDTHH:MM:SS+hhmm>
+#
+# First it removes staging folders older than one day. It removes only real
+# folders directly inside staging and never follows symbolic links.
+#
+# Prints either the two lines of a started run:
+#   run: <run-id>
+#   staging: <absolute path of the run folder>
+# or, when /security setup has to run first and could not be done here, that
+# one line and nothing else, with no run folder made:
+#   setup: needed
+#
+# The setup record ~/.security/setup-ok (written by setup-check) says setup
+# passed for this plugin version. It counts as missing when it is absent, is
+# a symbolic link, is not a plain file you own, or does not hold exactly
+# version=<this plugin's version>. When it is missing, new-run runs
+# setup-check itself, which checks the machine and writes the record if every
+# check passes, and then reads the record again. Only if the record is still
+# missing does new-run print "setup: needed". So a healthy machine needs no
+# setup round in the engineer's chat on its first run, and the run folder is
+# made only once setup is known to be in place.
+#
+# Exit codes: 0 OK; 2 usage error or refusal (HOME not usable, ~/.security or
+# its staging folder is a symbolic link or not yours, the repo path has
+# control characters, or the run folder could not be made). Writes only
+# inside ~/.security.
+
+LC_ALL=C
+export LC_ALL
+unset CDPATH
+umask 077
+
+usage() { /usr/bin/awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+refuse() { printf 'new-run: %s\n' "$1" >&2; exit 2; }
+
+ROOT=$(cd "$(/usr/bin/dirname "$0")/.." && pwd -P) || refuse "cannot find the plugin folder"
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  '') usage >&2; exit 2 ;;
+esac
+
+# reduce <text> <max length>: keep A-Za-z0-9._- only, as described above.
+reduce() {
+  r=$(printf '%s' "$1" | /usr/bin/tr -c 'A-Za-z0-9._-' '-' | /usr/bin/tr -s '.-')
+  r=$(printf '%s' "$r" | /usr/bin/sed -e 's/^[.-]*//' -e 's/[.-]*$//')
+  r=${r:0:$2}
+  printf '%s' "$r" | /usr/bin/sed -e 's/[.-]*$//'
+}
+
+home=${HOME:-}
+while [ "${home%/}" != "$home" ]; do home=${home%/}; done
+case "$home" in
+  /*) ;;
+  *) refuse "HOME is not set to an absolute path" ;;
+esac
+case "$home" in *[[:cntrl:]]*) refuse "HOME has control characters" ;; esac
+[ -d "$home" ] || refuse "HOME ($home) is not a folder"
+
+# Find the repo by walking up to a .git folder or file. This runs no git, so
+# settings in an untrusted repo cannot run anything.
+repo_root=
+d=$(pwd -P) || refuse "cannot read the current folder"
+while :; do
+  if [ -e "$d/.git" ]; then repo_root=$d; break; fi
+  [ "$d" = / ] && break
+  d=$(/usr/bin/dirname "$d")
+done
+case "$repo_root" in *[[:cntrl:]]*) refuse "the repo folder path has control characters" ;; esac
+repo_name=
+[ -n "$repo_root" ] && repo_name=$(reduce "$(/usr/bin/basename "$repo_root")" 80)
+
+topic=$(reduce "$*" 40)
+[ -n "$topic" ] || topic=run
+
+stamp=$(/bin/date '+%Y%m%d-%H%M%S %Y-%m-%dT%H:%M:%S%z') || refuse "date failed"
+hex=$(/usr/bin/od -An -N2 -tx1 /dev/urandom | /usr/bin/tr -d ' \n')
+case "$hex" in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  *) refuse "could not read random bytes" ;;
+esac
+
+security="$home/.security"
+stage="$security/staging"
+for dir in "$security" "$stage"; do
+  [ ! -L "$dir" ] || refuse "$dir is a symbolic link. Remove it and run again."
+  if [ -e "$dir" ]; then
+    [ -d "$dir" ] || refuse "$dir is not a folder"
+  else
+    /bin/mkdir "$dir" || refuse "cannot make $dir"
+  fi
+  [ -O "$dir" ] || refuse "$dir is not owned by you"
+  /bin/chmod 700 "$dir" || refuse "cannot set $dir to mode 700"
+done
+
+# The setup record is read, never written here, and only when it is a plain
+# file you own; a folder, link or pipe in its place counts as missing. When it
+# is missing, setup-check runs: it is the one thing that can put the record
+# there, it takes no arguments and writes nothing but its own record and the
+# guard's marker, so a helper steered by untrusted text gains nothing by
+# reaching this line. Its output goes nowhere, because the lines new-run
+# prints are a contract with the skill that reads them.
+version=$(/usr/bin/sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/.claude-plugin/plugin.json" 2>/dev/null | /usr/bin/head -n 1)
+case "$version" in ''|*[!0-9A-Za-z.+-]*) version= ;; esac
+marker="$security/setup-ok"
+setup_missing() {
+  [ -n "$version" ] || return 0
+  [ ! -L "$marker" ] || return 0
+  [ -f "$marker" ] || return 0
+  [ -O "$marker" ] || return 0
+  [ "$(/usr/bin/head -c 256 "$marker" 2>/dev/null)" = "version=$version" ] && return 1
+  return 0
+}
+if setup_missing; then
+  /bin/bash "$ROOT/scripts/setup-check" >/dev/null 2>&1
+  if setup_missing; then
+    printf 'setup: needed\n'
+    exit 0
+  fi
+fi
+
+/usr/bin/find "$stage" -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec /bin/rm -rf -- {} + 2>/dev/null
+
+run_id="${stamp%% *}-$topic-$hex"
+run_dir="$stage/$run_id"
+/bin/mkdir "$run_dir" || refuse "cannot make the run folder $run_dir"
+trap '/bin/rm -rf -- "$run_dir"; exit 2' HUP INT TERM
+
+printf 'repo_root=%s\nrepo_name=%s\ncreated=%s\n' "$repo_root" "$repo_name" "${stamp#* }" > "$run_dir/meta" &&
+  /bin/chmod 400 "$run_dir/meta" || {
+  /bin/rm -rf -- "$run_dir"
+  refuse "cannot write $run_dir/meta"
+}
+trap - HUP INT TERM
+
+printf 'run: %s\nstaging: %s\n' "$run_id" "$run_dir"
